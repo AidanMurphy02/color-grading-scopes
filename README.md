@@ -1,6 +1,6 @@
 # Color Grading Scopes
 
-A live video scope monitor that runs in the browser. It shows waveform, RGB parade, vectorscope, histogram and twin peaks (a 3D waveform) for a capture card, camera or screen feed.
+A live video scope monitor that runs in the browser. It shows waveform, RGB parade, vectorscope, histogram and Twin Peaks (a diamond scope) for a capture card, camera or screen feed.
 
 Open it at https://aidanmurphy02.github.io/color-grading-scopes/
 

@@ -94,7 +94,7 @@ video.src{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-eve
 <script>
 {
 const $ = id => document.getElementById(id);
-const TYPES = {pic:'Picture', wave:'Waveform · luma', overlay:'Waveform · RGB overlay', parade:'RGB parade', vec:'Vectorscope', hist:'Histogram', peaks:'Twin peaks · 3D waveform'};
+const TYPES = {pic:'Picture', wave:'Waveform · luma', overlay:'Waveform · RGB overlay', parade:'RGB parade', vec:'Vectorscope', hist:'Histogram', peaks:'Twin peaks · diamond'};
 const DEFAULT_SLOTS = ['pic','wave','parade','vec','hist','peaks'];
 const S = {n:6, slots:DEFAULT_SLOTS.slice(), bright:1, scale:'pct', vzoom:1, skin:true, q:480};
 try { Object.assign(S, JSON.parse(localStorage.getItem('cg-scopes') || '{}')); } catch(e){}
@@ -218,60 +218,88 @@ function buildGrid(){
 
 /* ---------- analysis ---------- */
 const ac = document.createElement('canvas'), actx = ac.getContext('2d', {willReadFrequently:true});
-let AW = 0, AH = 0, px = null, LW, RW, GW, BW, VC, VR, VG, VB;
+let AW = 0, AH = 0, px = null, WL, WP, VEC, UP, LO;
 const HS = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
-const VN = 256, NB = [-1, 1, -VN, VN];
-let BC, BR, BG, BB;
+const PN = 256;
+const plane = () => ({C:new Float32Array(PN*PN), R:new Float32Array(PN*PN), G:new Float32Array(PN*PN), B:new Float32Array(PN*PN)});
+const clearP = P => { P.C.fill(0); P.R.fill(0); P.G.fill(0); P.B.fill(0); };
+const addP = (P, x, y, r, g, b) => { const j = y*PN + x; P.C[j]++; P.R[j] += r; P.G[j] += g; P.B[j] += b; };
+const SPREAD = plane();
 function alloc(){
   AW = S.q; AH = Math.max(40, Math.min(Math.round(AW*1.2), Math.round(AW*src.h/src.w)));
   ac.width = AW; ac.height = AH;
-  LW = new Uint16Array(AW*256); RW = new Uint16Array(AW*256); GW = new Uint16Array(AW*256); BW = new Uint16Array(AW*256);
-  BC = new Float32Array(VN*VN); BR = new Float32Array(VN*VN); BG = new Float32Array(VN*VN); BB = new Float32Array(VN*VN);
-  VC = new Uint32Array(VN*VN); VR = new Float32Array(VN*VN); VG = new Float32Array(VN*VN); VB = new Float32Array(VN*VN);
+  WL = [0,1,2,3].map(() => new Float32Array(AW*256)); WP = [0,1,2,3].map(() => new Float32Array(AW*256));
+  VEC = plane(); UP = plane(); LO = plane();
 }
 let stats = {};
-function analyze(){
-  const want = AW !== S.q || AH !== Math.max(40, Math.min(Math.round(S.q*1.2), Math.round(S.q*src.h/src.w)));
-  if (want || !LW) alloc();
+function analyze(fresh){
+  if (!WL || AW !== S.q || AH !== Math.max(40, Math.min(Math.round(S.q*1.2), Math.round(S.q*src.h/src.w)))){ alloc(); fresh = false; }
   actx.drawImage(holding ? hold : src.el, 0, 0, AW, AH);
   px = actx.getImageData(0, 0, AW, AH).data;
   const used = new Set(slots.map((s,i) => S.slots[i]));
-  const nW = used.has('wave') || used.has('peaks'), nR = used.has('overlay') || used.has('parade'), nV = used.has('vec');
+  const nW = used.has('wave'), nR = used.has('overlay') || used.has('parade'), nV = used.has('vec'), nD = used.has('peaks');
   HS.forEach(h => h.fill(0));
-  if (nW) LW.fill(0);
-  if (nR){ RW.fill(0); GW.fill(0); BW.fill(0); }
-  if (nV){ VC.fill(0); VR.fill(0); VG.fill(0); VB.fill(0); }
-  const vs = 230*S.vzoom;
-  let hi = 0, lo = 0, sum = 0, mn = 255, mx = 0;
+  if (nW) WL[0].fill(0);
+  if (nR){ WL[1].fill(0); WL[2].fill(0); WL[3].fill(0); }
+  if (nV) clearP(VEC);
+  if (nD){ clearP(UP); clearP(LO); }
+  const vs = 230*S.vzoom, L = WL[0], RW = WL[1], GW = WL[2], BW = WL[3];
+  let hi = 0, lo = 0, sum = 0, mn = 255, mx = 0, satSum = 0, hr = 0, hg = 0, hb = 0, hw = 0;
   for (let y=0, i=0; y<AH; y++) for (let x=0; x<AW; x++, i+=4){
     const r = px[i], g = px[i+1], b = px[i+2], l = (r*54 + g*183 + b*19) >> 8;
     HS[0][r]++; HS[1][g]++; HS[2][b]++; HS[3][l]++;
     sum += l; if (l < mn) mn = l; if (l > mx) mx = l;
     if (r >= 254 || g >= 254 || b >= 254) hi++;
     if (r <= 1 && g <= 1 && b <= 1) lo++;
-    if (nW) LW[(255-l)*AW + x]++;
+    const M = r > g ? (r > b ? r : b) : (g > b ? g : b), m = r < g ? (r < b ? r : b) : (g < b ? g : b), c = M - m;
+    if (M) satSum += c / M;
+    if (c > 8){ hr += (r - m)*c; hg += (g - m)*c; hb += (b - m)*c; hw += c; }
+    if (nW) L[(255-l)*AW + x]++;
     if (nR){ RW[(255-r)*AW + x]++; GW[(255-g)*AW + x]++; BW[(255-b)*AW + x]++; }
     if (nV){
       const cb = (-29.2*r - 98.3*g + 127.5*b)/65025, cr = (127.5*r - 115.8*g - 11.7*b)/65025;
       const vx = Math.round(128 + cb*vs), vy = Math.round(128 - cr*vs);
-      if (vx >= 0 && vy >= 0 && vx < VN && vy < VN){ const j = vy*VN + vx; VC[j]++; VR[j] += r; VG[j] += g; VB[j] += b; }
+      if (vx >= 0 && vy >= 0 && vx < PN && vy < PN) addP(VEC, vx, vy, r, g, b);
+    }
+    if (nD){
+      addP(UP, (b - g + 255) >> 1, 255 - ((b + g) >> 1), r, g, b);
+      addP(LO, (r - g + 255) >> 1, (r + g) >> 1, r, g, b);
     }
   }
+  // phosphor-style persistence on live video smooths frame-to-frame noise
+  const a = fresh && src.live ? .45 : 0;
+  for (let c=0; c<4; c++){ if ((c === 0 && !nW) || (c > 0 && !nR)) continue; const A = WL[c], P = WP[c]; if (a) for (let j=0; j<A.length; j++) P[j] = P[j]*a + A[j]*(1 - a); else P.set(A); }
   const n = AW*AH;
-  stats = {avg:sum/n, mn, mx, hi:hi/n*100, lo:lo/n*100};
+  let hue = null;
+  if (hw > n*.02){ const R = hr/hw, G = hg/hw, B = hb/hw, Mx = Math.max(R, G, B), Mn = Math.min(R, G, B), C = Mx - Mn || 1;
+    let h = Mx === R ? ((G - B)/C) % 6 : Mx === G ? (B - R)/C + 2 : (R - G)/C + 4; hue = Math.round((h*60 + 360) % 360); }
+  stats = {avg:sum/n, mn, mx, hi:hi/n*100, lo:lo/n*100, sat:satSum/n*100, hue};
 }
 
 /* ---------- drawing ---------- */
 const off = document.createElement('canvas'), ox = off.getContext('2d');
 let imgCache = null;
 function img(w, h){ if (!imgCache || imgCache.width !== w || imgCache.height !== h) imgCache = new ImageData(w, h); return imgCache; }
-function blit(im, ctx, x, y, w, h){ if (off.width !== im.width || off.height !== im.height){ off.width = im.width; off.height = im.height; } ox.putImageData(im, 0, 0); ctx.imageSmoothingEnabled = true; ctx.drawImage(off, x, y, w, h); }
-const K = () => S.bright * 90 / AH;
-function waveImage(arrs, cols){
-  const im = img(AW, 256), d = im.data, k = K();
-  for (let j=0; j<AW*256; j++){
+function blit(im, ctx, x, y, w, h){ if (off.width !== im.width || off.height !== im.height){ off.width = im.width; off.height = im.height; } ox.putImageData(im, 0, 0); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; ctx.drawImage(off, x, y, w, h); }
+const TMP = [new Float32Array(0), new Float32Array(0), new Float32Array(0)], TB = [new Float32Array(0)];
+const tmp = (arr, i, n) => { if (arr[i].length < n) arr[i] = new Float32Array(n); const t = arr[i].subarray(0, n); t.fill(0); return t; };
+// Bin analysis columns down to the plot's real pixel width (never resample down), then soften 1-2-1 vertically
+// so 8-bit code values join into a continuous trace instead of a comb of separate lines.
+function waveImage(arrs, cols, plotW){
+  const ow = Math.max(16, Math.min(AW, Math.round(plotW))), im = img(ow, 256), d = im.data;
+  const k = S.bright * 60 / (AH * AW / ow), cx = new Uint16Array(AW);
+  const cnt = new Uint16Array(ow), wt = new Float32Array(AW);
+  for (let x=0; x<AW; x++){ cx[x] = Math.min(ow - 1, (x * ow / AW) | 0); cnt[cx[x]]++; }
+  for (let x=0; x<AW; x++) wt[x] = (AW / ow) / cnt[cx[x]];  // equal weight per output column, so no striping
+  const bins = arrs.map((A, c) => {
+    const o = tmp(TMP, c, ow*256), t = tmp(TB, 0, ow*256);
+    for (let row=0; row<256; row++){ const ba = row*AW, bo = row*ow; for (let x=0; x<AW; x++){ const v = A[ba + x]; if (v) t[bo + cx[x]] += v*wt[x]; } }
+    for (let row=0; row<256; row++){ const bo = row*ow, up = row ? bo - ow : bo, dn = row < 255 ? bo + ow : bo; for (let x=0; x<ow; x++) o[bo + x] = .5*t[bo + x] + .25*t[up + x] + .25*t[dn + x]; }
+    return o;
+  });
+  for (let j=0, n=ow*256; j<n; j++){
     let R = 0, G = 0, B = 0;
-    for (let c=0; c<arrs.length; c++){ const n = arrs[c][j]; if (n){ const f = 1 - Math.exp(-n*k); R += cols[c][0]*f; G += cols[c][1]*f; B += cols[c][2]*f; } }
+    for (let c=0; c<bins.length; c++){ const v = bins[c][j]; if (v > .01){ const f = 1 - Math.exp(-v*k); R += cols[c][0]*f; G += cols[c][1]*f; B += cols[c][2]*f; } }
     const o = j*4; d[o] = R; d[o+1] = G; d[o+2] = B; d[o+3] = 255;
   }
   return im;
@@ -292,31 +320,35 @@ function graticule(ctx, x, y, w, h, d, labels){
   });
   ctx.setLineDash([]);
 }
-const CW = [200,255,210], CR = [255,80,80], CG = [70,225,110], CB = [90,140,255];
+const CW = [190,255,200], CR = [255,80,80], CG = [70,225,110], CB = [90,140,255];
 function plotRect(s){ const d = s.d, ml = 34*d; return [ml, 8*d, s.cv.width - ml - 6*d, s.cv.height - 16*d]; }
-function drawWave(s){ const [x,y,w,h] = plotRect(s); blit(waveImage([LW],[CW]), s.ctx, x, y, w, h); graticule(s.ctx, x, y, w, h, s.d, true); }
-function drawOverlay(s){ const [x,y,w,h] = plotRect(s); blit(waveImage([RW,GW,BW],[CR,CG,CB]), s.ctx, x, y, w, h); graticule(s.ctx, x, y, w, h, s.d, true); }
+function drawWave(s){ const [x,y,w,h] = plotRect(s); blit(waveImage([WP[0]],[CW], w), s.ctx, x, y, w, h); graticule(s.ctx, x, y, w, h, s.d, true); }
+function drawOverlay(s){ const [x,y,w,h] = plotRect(s); blit(waveImage([WP[1],WP[2],WP[3]],[CR,CG,CB], w), s.ctx, x, y, w, h); graticule(s.ctx, x, y, w, h, s.d, true); }
 function drawParade(s){
-  const [x,y,w,h] = plotRect(s), gap = 4*s.d, pw = (w - 2*gap)/3;
-  [[RW,CR],[GW,CG],[BW,CB]].forEach(([a,c],i) => { const px0 = x + i*(pw + gap); blit(waveImage([a],[c]), s.ctx, px0, y, pw, h); graticule(s.ctx, px0, y, pw, h, s.d, i === 0); });
+  const [x,y,w,h] = plotRect(s), gap = 6*s.d, pw = (w - 2*gap)/3;
+  [[WP[1],CR],[WP[2],CG],[WP[3],CB]].forEach(([a,c],i) => { const px0 = x + i*(pw + gap); blit(waveImage([a],[c], pw), s.ctx, px0, y, pw, h); graticule(s.ctx, px0, y, pw, h, s.d, i === 0); });
+}
+// 2D density plot (vectorscope, diamonds): spread each hit to its 4 neighbours, colour by the pixels' own average colour
+function planeImage(P){
+  const im = img(PN, PN), dd = im.data, kk = S.bright * .5, C = SPREAD.C, R = SPREAD.R, G = SPREAD.G, B = SPREAD.B;
+  C.set(P.C); R.set(P.R); G.set(P.G); B.set(P.B);
+  for (let y=1; y<PN-1; y++) for (let x=1; x<PN-1; x++){
+    const j = y*PN + x, n = P.C[j]; if (!n) continue;
+    for (const q of [j-1, j+1, j-PN, j+PN]){ C[q] += n*.5; R[q] += P.R[j]*.5; G[q] += P.G[j]*.5; B[q] += P.B[j]*.5; }
+  }
+  for (let j=0; j<PN*PN; j++){
+    const n = C[j], o = j*4;
+    if (!n){ dd[o] = dd[o+1] = dd[o+2] = 0; dd[o+3] = 255; continue; }
+    const r = R[j]/n, g = G[j]/n, b = B[j]/n, m = Math.max(r, g, b, 40), f = (1 - Math.exp(-n*kk))*255;
+    dd[o] = (.4 + .6*r/m)*f; dd[o+1] = (.4 + .6*g/m)*f; dd[o+2] = (.4 + .6*b/m)*f; dd[o+3] = 255;
+  }
+  return im;
 }
 const yuv = (r,g,b) => [-.1146*r - .3854*g + .5*b, .5*r - .4542*g - .0458*b];
 const TARGETS = [['R',1,0,0],['Yl',1,1,0],['G',0,1,0],['Cy',0,1,1],['B',0,0,1],['Mg',1,0,1]];
 function drawVec(s){
-  const {ctx, cv, d} = s, W = cv.width, H = cv.height, Sz = Math.min(W, H) - 10*d, x0 = (W - Sz)/2, y0 = (H - Sz)/2, cx = W/2, cy = H/2, k = Sz/VN, vs = 230*S.vzoom;
-  const im = img(VN, VN), dd = im.data, kk = S.bright * .5;
-  for (let j=0; j<VN*VN; j++){ BC[j] = VC[j]; BR[j] = VR[j]; BG[j] = VG[j]; BB[j] = VB[j]; }
-  for (let y=1; y<VN-1; y++) for (let x=1; x<VN-1; x++){
-    const j = y*VN + x, n = VC[j]; if (!n) continue;
-    for (const o of NB){ const q = j + o; BC[q] += n*.5; BR[q] += VR[j]*.5; BG[q] += VG[j]*.5; BB[q] += VB[j]*.5; }
-  }
-  for (let j=0; j<VN*VN; j++){
-    const n = BC[j], o = j*4;
-    if (!n){ dd[o] = dd[o+1] = dd[o+2] = 0; dd[o+3] = 255; continue; }
-    const r = BR[j]/n, g = BG[j]/n, b = BB[j]/n, m = Math.max(r, g, b, 40), f = (1 - Math.exp(-n*kk))*255;
-    dd[o] = (.4 + .6*r/m)*f; dd[o+1] = (.4 + .6*g/m)*f; dd[o+2] = (.4 + .6*b/m)*f; dd[o+3] = 255;
-  }
-  blit(im, ctx, x0, y0, Sz, Sz);
+  const {ctx, cv, d} = s, W = cv.width, H = cv.height, Sz = Math.min(W, H) - 10*d, x0 = (W - Sz)/2, y0 = (H - Sz)/2, cx = W/2, cy = H/2, k = Sz/PN, vs = 230*S.vzoom;
+  blit(planeImage(VEC), ctx, x0, y0, Sz, Sz);
   ctx.globalCompositeOperation = 'lighter';
   ctx.strokeStyle = 'rgba(255,255,255,.2)'; ctx.lineWidth = d;
   ctx.beginPath(); ctx.arc(cx, cy, Sz/2 - d, 0, 7); ctx.moveTo(x0, cy); ctx.lineTo(x0 + Sz, cy); ctx.moveTo(cx, y0); ctx.lineTo(cx, y0 + Sz); ctx.stroke();
@@ -352,27 +384,34 @@ function drawHist(s){
   for (let i=0; i<256; i++) i ? ctx.lineTo(X(i), Y(HS[3][i])) : ctx.moveTo(X(i), Y(HS[3][i]));
   ctx.stroke();
 }
+// Twin peaks: stacked diamonds. Upper plots B−G across and B+G up; lower plots R−G across and R+G down.
+// Black sits where the diamonds meet, neutrals run straight up/down the centre line, white at the tips.
 function drawPeaks(s){
-  const {ctx, cv, d} = s, W = cv.width, H = cv.height, C = Math.min(AW, 160), R = 64, sx = AW / C;
-  const grid = new Float32Array(R*C);
-  for (let row=0; row<256; row++){ const lv = (255 - row) >> 2, base = row*AW; for (let x=0; x<AW; x++){ const n = LW[base + x]; if (n) grid[lv*C + Math.min(C-1, (x/sx) | 0)] += n; } }
-  let gmax = 1; for (let j=0; j<grid.length; j++) if (grid[j] > gmax) gmax = grid[j];
-  const gain = Math.sqrt(S.bright);
-  const labels = [];
-  const ml = 30*d, mb = 14*d, depth = H*.5, hgt = H*.42;
-  ctx.lineWidth = Math.max(1, d*.9);
-  ctx.font = `${12*d}px Inter,sans-serif`; ctx.fillStyle = '#9d9da6'; ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
-  for (let r=R-1; r>=0; r--){
-    const t = r/(R-1), shrink = 1 - .3*t, y0 = H - mb - t*depth, w = (W - ml - 8*d)*shrink, x0 = ml + (W - ml - 8*d - w)/2, hs = hgt*shrink;
-    ctx.beginPath(); ctx.moveTo(x0, y0);
-    for (let c=0; c<C; c++){ const h = Math.min(1, Math.sqrt(grid[r*C + c]/gmax)*gain); ctx.lineTo(x0 + c/(C-1)*w, y0 - h*hs); }
-    ctx.lineTo(x0 + w, y0); ctx.closePath();
-    ctx.fillStyle = '#000'; ctx.fill();
-    const li = 35 + 55*t;
-    ctx.strokeStyle = `hsl(${150 - 110*t},70%,${li}%)`; ctx.stroke();
-    if (r === 0 || r === R-1 || r === ((R-1)/2 | 0)) labels.push([r === 0 ? '0' : r === R-1 ? '100' : '50', x0 - 4*d, y0]);
-  }
-  ctx.fillStyle = '#9d9da6'; labels.forEach(([l, x, y]) => ctx.fillText(l, x, y));
+  const {ctx, cv, d} = s, W = cv.width, H = cv.height, m = 10*d;
+  const sd = Math.min((W - 2*m)/2, (H - 2*m)/4), cx = W/2, cy = H/2;
+  blit(planeImage(UP), ctx, cx - sd, cy - 2*sd, 2*sd, 2*sd);
+  ctx.globalCompositeOperation = 'lighter';
+  blit(planeImage(LO), ctx, cx - sd, cy, 2*sd, 2*sd);
+  ctx.lineWidth = d; ctx.strokeStyle = 'rgba(255,255,255,.35)';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy); ctx.lineTo(cx + sd, cy - sd); ctx.lineTo(cx, cy - 2*sd); ctx.lineTo(cx - sd, cy - sd); ctx.closePath();
+  ctx.moveTo(cx, cy); ctx.lineTo(cx + sd, cy + sd); ctx.lineTo(cx, cy + 2*sd); ctx.lineTo(cx - sd, cy + sd); ctx.closePath();
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.beginPath();
+  [.25, .5, .75].forEach(v => {
+    // inner diamonds: where the brightest channel of the pair reaches v (gamut guide), plus neutral ticks
+    const q = 2*sd*v;
+    [-1, 1].forEach(dir => { ctx.moveTo(cx - sd*v, cy + dir*sd*v); ctx.lineTo(cx, cy + dir*q); ctx.lineTo(cx + sd*v, cy + dir*sd*v); });
+  });
+  ctx.moveTo(cx, cy - 2*sd); ctx.lineTo(cx, cy + 2*sd);
+  ctx.stroke();
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.font = `${12*d}px Inter,sans-serif`; ctx.textBaseline = 'middle'; ctx.fillStyle = '#9d9da6';
+  ctx.textAlign = 'left'; ctx.fillText('B', cx + sd*.62, cy - sd*1.45); ctx.fillText('R', cx + sd*.62, cy + sd*1.45);
+  ctx.textAlign = 'right'; ctx.fillText('G', cx - sd*.62, cy - sd*1.45); ctx.fillText('G', cx - sd*.62, cy + sd*1.45);
+  const lines = [`Luma ${(stats.avg/2.55).toFixed(0)}%`, `Sat ${stats.sat.toFixed(0)}%`, `Hue ${stats.hue == null ? '–' : stats.hue + '°'}`];
+  ctx.textAlign = 'left'; ctx.font = `500 ${13*d}px "Space Grotesk",Inter,sans-serif`; ctx.fillStyle = '#ececee';
+  lines.forEach((t, i) => ctx.fillText(t, 10*d, 14*d + i*18*d));
 }
 function drawPic(s){
   const {ctx, cv} = s, el = holding ? hold : src.el, sc = Math.min(cv.width/src.w, cv.height/src.h), w = src.w*sc, h = src.h*sc;
@@ -380,7 +419,7 @@ function drawPic(s){
 }
 const DRAW = {pic:drawPic, wave:drawWave, overlay:drawOverlay, parade:drawParade, vec:drawVec, hist:drawHist, peaks:drawPeaks};
 function drawAll(){
-  slots.forEach((s, i) => { s.ctx.fillStyle = '#000'; s.ctx.fillRect(0, 0, s.cv.width, s.cv.height); try { DRAW[S.slots[i]](s); } catch(e){} });
+  slots.forEach((s, i) => { s.ctx.fillStyle = '#000'; s.ctx.fillRect(0, 0, s.cv.width, s.cv.height); try { DRAW[S.slots[i]](s); } catch(e){ console.error(e); } });
   const pct = v => (v/2.55).toFixed(0) + '%';
   $('sAvg').textContent = pct(stats.avg); $('sMinMax').textContent = `${pct(stats.mn)} / ${pct(stats.mx)}`;
   $('sHi').textContent = stats.hi.toFixed(1) + '%'; $('sLo').textContent = stats.lo.toFixed(1) + '%';
@@ -392,7 +431,7 @@ let frames = 0, fpsT = performance.now();
 function tick(now){
   let fresh = false;
   if (src.live && !holding && vid.readyState >= 2 && vid.currentTime !== lastVT){ lastVT = vid.currentTime; fresh = true; }
-  if (fresh || dirty){ dirty = false; try { analyze(); drawAll(); frames++; } catch(e){ status('Scope error: ' + e.message, 'err'); } }
+  if (fresh || dirty){ dirty = false; try { analyze(fresh); drawAll(); frames++; } catch(e){ status('Scope error: ' + e.message, 'err'); } }
   if (now - fpsT > 1000){ $('sFps').textContent = src.live && !holding ? Math.round(frames*1000/(now - fpsT)) + ' fps' : 'idle'; frames = 0; fpsT = now; }
   requestAnimationFrame(tick);
 }
