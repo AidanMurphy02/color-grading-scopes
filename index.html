@@ -218,7 +218,7 @@ function buildGrid(){
 
 /* ---------- analysis ---------- */
 const ac = document.createElement('canvas'), actx = ac.getContext('2d', {willReadFrequently:true});
-let AW = 0, AH = 0, px = null, WL, WP, VEC, UP, LO;
+let AW = 0, AH = 0, px = null, WL, WP, VEC, UP, LO, VECp, UPp, LOp;
 const HS = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
 const PN = 256;
 const plane = () => ({C:new Float32Array(PN*PN), R:new Float32Array(PN*PN), G:new Float32Array(PN*PN), B:new Float32Array(PN*PN)});
@@ -229,7 +229,7 @@ function alloc(){
   AW = S.q; AH = Math.max(40, Math.min(Math.round(AW*1.2), Math.round(AW*src.h/src.w)));
   ac.width = AW; ac.height = AH;
   WL = [0,1,2,3].map(() => new Float32Array(AW*256)); WP = [0,1,2,3].map(() => new Float32Array(AW*256));
-  VEC = plane(); UP = plane(); LO = plane();
+  VEC = plane(); UP = plane(); LO = plane(); VECp = plane(); UPp = plane(); LOp = plane();
 }
 let stats = {};
 function analyze(fresh){
@@ -268,7 +268,11 @@ function analyze(fresh){
   }
   // phosphor-style persistence on live video smooths frame-to-frame noise
   const a = fresh && src.live ? .45 : 0;
-  for (let c=0; c<4; c++){ if ((c === 0 && !nW) || (c > 0 && !nR)) continue; const A = WL[c], P = WP[c]; if (a) for (let j=0; j<A.length; j++) P[j] = P[j]*a + A[j]*(1 - a); else P.set(A); }
+  const blend = (A, P) => { if (a) for (let j=0; j<A.length; j++) P[j] = P[j]*a + A[j]*(1 - a); else P.set(A); };
+  for (let c=0; c<4; c++){ if ((c === 0 && !nW) || (c > 0 && !nR)) continue; blend(WL[c], WP[c]); }
+  const blendP = (A, P) => { blend(A.C, P.C); blend(A.R, P.R); blend(A.G, P.G); blend(A.B, P.B); };
+  if (nV) blendP(VEC, VECp);
+  if (nD){ blendP(UP, UPp); blendP(LO, LOp); }
   const n = AW*AH;
   let hue = null;
   if (hw > n*.02){ const R = hr/hw, G = hg/hw, B = hb/hw, Mx = Math.max(R, G, B), Mn = Math.min(R, G, B), C = Mx - Mn || 1;
@@ -277,10 +281,13 @@ function analyze(fresh){
 }
 
 /* ---------- drawing ---------- */
-const off = document.createElement('canvas'), ox = off.getContext('2d');
+// One scratch canvas per draw within a frame: Safari copies a source canvas lazily, so reusing one
+// scratch canvas for several panels makes them all show the last image drawn into it.
+const POOL = []; let poolI = 0;
+const scratch = () => { if (!POOL[poolI]){ const c = document.createElement('canvas'); POOL[poolI] = {c, x:c.getContext('2d')}; } return POOL[poolI++]; };
 let imgCache = null;
 function img(w, h){ if (!imgCache || imgCache.width !== w || imgCache.height !== h) imgCache = new ImageData(w, h); return imgCache; }
-function blit(im, ctx, x, y, w, h){ if (off.width !== im.width || off.height !== im.height){ off.width = im.width; off.height = im.height; } ox.putImageData(im, 0, 0); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; ctx.drawImage(off, x, y, w, h); }
+function blit(im, ctx, x, y, w, h){ const {c: off, x: ox} = scratch(); if (off.width !== im.width || off.height !== im.height){ off.width = im.width; off.height = im.height; } ox.putImageData(im, 0, 0); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; ctx.drawImage(off, x, y, w, h); }
 const TMP = [new Float32Array(0), new Float32Array(0), new Float32Array(0)], TB = [new Float32Array(0)];
 const tmp = (arr, i, n) => { if (arr[i].length < n) arr[i] = new Float32Array(n); const t = arr[i].subarray(0, n); t.fill(0); return t; };
 // Bin analysis columns down to the plot's real pixel width (never resample down), then soften 1-2-1 vertically
@@ -348,7 +355,7 @@ const yuv = (r,g,b) => [-.1146*r - .3854*g + .5*b, .5*r - .4542*g - .0458*b];
 const TARGETS = [['R',1,0,0],['Yl',1,1,0],['G',0,1,0],['Cy',0,1,1],['B',0,0,1],['Mg',1,0,1]];
 function drawVec(s){
   const {ctx, cv, d} = s, W = cv.width, H = cv.height, Sz = Math.min(W, H) - 10*d, x0 = (W - Sz)/2, y0 = (H - Sz)/2, cx = W/2, cy = H/2, k = Sz/PN, vs = 230*S.vzoom;
-  blit(planeImage(VEC), ctx, x0, y0, Sz, Sz);
+  blit(planeImage(VECp), ctx, x0, y0, Sz, Sz);
   ctx.globalCompositeOperation = 'lighter';
   ctx.strokeStyle = 'rgba(255,255,255,.2)'; ctx.lineWidth = d;
   ctx.beginPath(); ctx.arc(cx, cy, Sz/2 - d, 0, 7); ctx.moveTo(x0, cy); ctx.lineTo(x0 + Sz, cy); ctx.moveTo(cx, y0); ctx.lineTo(cx, y0 + Sz); ctx.stroke();
@@ -389,9 +396,9 @@ function drawHist(s){
 function drawPeaks(s){
   const {ctx, cv, d} = s, W = cv.width, H = cv.height, m = 10*d;
   const sd = Math.min((W - 2*m)/2, (H - 2*m)/4), cx = W/2, cy = H/2;
-  blit(planeImage(UP), ctx, cx - sd, cy - 2*sd, 2*sd, 2*sd);
+  blit(planeImage(UPp), ctx, cx - sd, cy - 2*sd, 2*sd, 2*sd);
   ctx.globalCompositeOperation = 'lighter';
-  blit(planeImage(LO), ctx, cx - sd, cy, 2*sd, 2*sd);
+  blit(planeImage(LOp), ctx, cx - sd, cy, 2*sd, 2*sd);
   ctx.lineWidth = d; ctx.strokeStyle = 'rgba(255,255,255,.35)';
   ctx.beginPath();
   ctx.moveTo(cx, cy); ctx.lineTo(cx + sd, cy - sd); ctx.lineTo(cx, cy - 2*sd); ctx.lineTo(cx - sd, cy - sd); ctx.closePath();
@@ -419,6 +426,7 @@ function drawPic(s){
 }
 const DRAW = {pic:drawPic, wave:drawWave, overlay:drawOverlay, parade:drawParade, vec:drawVec, hist:drawHist, peaks:drawPeaks};
 function drawAll(){
+  poolI = 0;
   slots.forEach((s, i) => { s.ctx.fillStyle = '#000'; s.ctx.fillRect(0, 0, s.cv.width, s.cv.height); try { DRAW[S.slots[i]](s); } catch(e){ console.error(e); } });
   const pct = v => (v/2.55).toFixed(0) + '%';
   $('sAvg').textContent = pct(stats.avg); $('sMinMax').textContent = `${pct(stats.mn)} / ${pct(stats.mx)}`;
