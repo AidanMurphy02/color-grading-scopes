@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body>
+<title>Color Grading Scopes</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a reference scope rack, quiet and exact
+   IDEA a hardware scope monitor bolted beside the grading desk: input select on top, a wall of scopes below
+   PICTURE the live scopes themselves, filling the screen, in a 1/2/4/6 grid
+   COLOUR neutral grey #141416 surround, black scope wells, ink #ececee, coral accent for warnings and legal-range lines
+   TYPE Space Grotesk for figures + Inter
+   LAYOUT laptop/iPad landscape: 3x2 grid fills the screen under one toolbar. phone: stacked scopes scroll */
+:root{color-scheme:dark;--bg:#141416;--panel:#1e1e21;--well:#000;--line:#2e2e33;--ink:#ececee;--mute:#9d9da6;--acc:#ff6b4a}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;background:var(--bg)}
+body{color:var(--ink);font:14px/1.4 Inter,system-ui,sans-serif;overflow-x:clip}
+.app{height:100%;display:flex;flex-direction:column;gap:8px;padding:max(8px,env(safe-area-inset-top,0px)) max(12px,env(safe-area-inset-right,0px)) max(8px,env(safe-area-inset-bottom,0px)) max(12px,env(safe-area-inset-left,0px))}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+h1{font:600 20px/1 "Space Grotesk",Inter,sans-serif;letter-spacing:-.02em;margin:0 10px 0 0;white-space:nowrap}
+button,select,.chip{font:500 14px Inter,sans-serif;color:var(--ink);background:#29292d;border:1px solid #3a3a40;border-radius:6px;padding:6px 10px;min-height:36px;cursor:pointer}
+select{max-width:220px}
+button:hover{background:#333338}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+button[aria-pressed=true]{background:var(--ink);color:#111;border-color:var(--ink)}
+button:disabled{opacity:.4;cursor:default}
+.grp{display:flex;gap:4px;align-items:center}
+.sp{flex:1}
+#status{font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+#status.live{color:var(--ink)}
+#status.live::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:#e33;margin-right:6px;vertical-align:1px}
+#status.err{color:var(--acc);white-space:normal}
+.stats{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:13px;color:var(--mute)}
+.stats b{font:500 14px "Space Grotesk",sans-serif;color:var(--ink);font-variant-numeric:tabular-nums}
+.stats b.warn{color:var(--acc)}
+.set{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--mute)}
+.set input[type=range]{width:90px;accent-color:var(--ink)}
+.grid{flex:1;display:grid;gap:8px;min-height:0}
+.grid[data-n="1"]{grid-template:minmax(0,1fr)/minmax(0,1fr)}
+.grid[data-n="2"]{grid-template:minmax(0,1fr)/repeat(2,minmax(0,1fr))}
+.grid[data-n="4"]{grid-template:repeat(2,minmax(0,1fr))/repeat(2,minmax(0,1fr))}
+.grid[data-n="6"]{grid-template:repeat(2,minmax(0,1fr))/repeat(3,minmax(0,1fr))}
+.slot{background:var(--panel);border:1px solid var(--line);border-radius:6px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.slot header{display:flex;align-items:center;gap:6px;padding:4px}
+.slot select{min-height:30px;padding:3px 6px;font-size:13px;background:transparent;border-color:transparent}
+.slot select:hover{border-color:#3a3a40}
+.well{position:relative;flex:1;background:var(--well);min-height:0}
+.well canvas{position:absolute;inset:0;width:100%;height:100%}
+.hold-tag{margin-left:auto;font:600 12px Inter,sans-serif;color:#111;background:var(--acc);border-radius:4px;padding:2px 6px}
+@media(max-width:760px){html,body{height:auto}.app{height:auto}.grid[data-n]{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-rows:280px}h1{font-size:18px}}
+@media(max-width:760px) and (orientation:landscape){.grid[data-n]{grid-template-columns:repeat(2,minmax(0,1fr))}}
+video.src{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+</style>
+
+<div class="app">
+  <div class="bar">
+    <h1>Color Grading Scopes</h1>
+    <div class="grp">
+      <button id="camBtn" type="button" title="Webcam, built-in camera or a UVC/USB capture card">Camera / capture card</button>
+      <select id="devSel" aria-label="Video input" hidden></select>
+      <button id="scrBtn" type="button" title="Share a screen, window or browser tab">Screen</button>
+      <button id="tpBtn" type="button" title="Built-in 75% colour bars and ramp">Test pattern</button>
+    </div>
+    <span id="status">Test pattern · 1280×720</span>
+    <span class="sp"></span>
+    <div class="grp" role="group" aria-label="Layout" id="layoutGrp">
+      <button type="button" data-n="1" title="1 scope (key 1)">1</button>
+      <button type="button" data-n="2" title="2 scopes (key 2)">2</button>
+      <button type="button" data-n="4" title="4 scopes (key 4)">4</button>
+      <button type="button" data-n="6" title="6 scopes (key 6)">6</button>
+    </div>
+    <button id="holdBtn" type="button" aria-pressed="false" title="Freeze the current frame (H)">Hold</button>
+    <button id="fsBtn" type="button" title="Full screen (F)">Full screen</button>
+  </div>
+  <div class="bar">
+    <div class="stats">
+      <span>Avg luma <b id="sAvg">–</b></span>
+      <span>Min / max <b id="sMinMax">–</b></span>
+      <span>Clipped <b id="sHi">–</b></span>
+      <span>Crushed <b id="sLo">–</b></span>
+      <span>Scope rate <b id="sFps">–</b></span>
+    </div>
+    <span class="sp"></span>
+    <label class="set">Brightness <input type="range" id="bright" min="0.25" max="4" step="0.05" value="1"></label>
+    <label class="set">Scale <select id="scale"><option value="pct">Percent</option><option value="10">10-bit</option><option value="ire">IRE</option></select></label>
+    <label class="set">Vector zoom <select id="vzoom"><option value="1">1×</option><option value="2">2×</option></select></label>
+    <label class="set">Analysis <select id="qual"><option value="320">Fast</option><option value="480">Standard</option><option value="720">Fine</option></select></label>
+    <button id="skinBtn" type="button" aria-pressed="true" title="Skin tone line on the vectorscope">Skin line</button>
+  </div>
+  <main class="grid" id="grid" data-n="6"></main>
+</div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const TYPES = {pic:'Picture', wave:'Waveform · luma', overlay:'Waveform · RGB overlay', parade:'RGB parade', vec:'Vectorscope', hist:'Histogram', peaks:'Twin peaks · 3D waveform'};
+const DEFAULT_SLOTS = ['pic','wave','parade','vec','hist','peaks'];
+const S = {n:6, slots:DEFAULT_SLOTS.slice(), bright:1, scale:'pct', vzoom:1, skin:true, q:480};
+try { Object.assign(S, JSON.parse(localStorage.getItem('cg-scopes') || '{}')); } catch(e){}
+const save = () => { try { localStorage.setItem('cg-scopes', JSON.stringify(S)); } catch(e){} };
+
+/* ---------- sources ---------- */
+const tp = document.createElement('canvas'); tp.width = 1280; tp.height = 720;
+(function drawPattern(){
+  const c = tp.getContext('2d'), W = 1280, H = 720, bw = W/7;
+  const bars = ['#bfbfbf','#bfbf00','#00bfbf','#00bf00','#bf00bf','#bf0000','#0000bf'];
+  bars.forEach((col,i) => { c.fillStyle = col; c.fillRect(Math.round(i*bw), 0, Math.ceil(bw), H*.58); });
+  ['#0000bf','#131313','#bf00bf','#131313','#00bfbf','#131313','#bfbfbf'].forEach((col,i) => { c.fillStyle = col; c.fillRect(Math.round(i*bw), H*.58, Math.ceil(bw), H*.1); });
+  const g = c.createLinearGradient(0,0,W*.6,0); g.addColorStop(0,'#000'); g.addColorStop(1,'#fff');
+  c.fillStyle = g; c.fillRect(0, H*.68, W*.6, H*.32);
+  [['#c29682',.6],['#735244',.7],['#fff',.8],['#000',.9]].forEach(([col,x]) => { c.fillStyle = col; c.fillRect(W*x, H*.68, W*.1, H*.32); });
+})();
+const vid = document.createElement('video');
+vid.className = 'src'; vid.muted = true; vid.playsInline = true; vid.autoplay = true; vid.setAttribute('playsinline','');
+document.body.append(vid);
+let src = {el:tp, w:1280, h:720, live:false}, stream = null, lastVT = -1, dirty = true;
+const hold = document.createElement('canvas'); let holding = false;
+
+function status(t, cls){ const s = $('status'); s.textContent = t; s.className = cls || ''; }
+function stopStream(){ if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; } vid.srcObject = null; }
+function useTestPattern(){ stopStream(); src = {el:tp, w:1280, h:720, live:false}; status('Test pattern · 75% bars, ramp, skin patches · 1280×720'); dirty = true; }
+const inFrame = (() => { try { return window.self !== window.top; } catch(e){ return true; } })();
+function explain(e, what){
+  const n = e && e.name;
+  if (n === 'NotAllowedError' || n === 'SecurityError')
+    return inFrame ? `${what} is blocked inside this embedded view. Open the standalone file in Chrome, Edge or Safari instead.` : `${what} permission was denied. Allow it in the browser's site settings, then try again.`;
+  if (n === 'NotFoundError' || n === 'OverconstrainedError') return 'No video input found. Check the capture card is plugged in and not in use by another app (OBS, Zoom).';
+  if (n === 'NotReadableError') return 'The device is busy or failed to start. Close other apps using it, then try again.';
+  return `${what} failed: ${(e && e.message) || n || 'unknown error'}`;
+}
+async function attach(s, kind){
+  stopStream(); stream = s; vid.srcObject = s;
+  try { await vid.play(); } catch(e){}
+  const tr = s.getVideoTracks()[0], st = tr.getSettings ? tr.getSettings() : {};
+  const go = () => {
+    src = {el:vid, w:vid.videoWidth || st.width || 1280, h:vid.videoHeight || st.height || 720, live:true};
+    status(`${kind} · ${tr.label || 'video'} · ${src.w}×${src.h}${st.frameRate ? ' · ' + Math.round(st.frameRate) + ' fps' : ''}`, 'live');
+    dirty = true;
+  };
+  if (vid.readyState >= 1) go(); else vid.onloadedmetadata = go;
+  vid.onresize = go;
+  tr.onended = () => { if (stream === s) useTestPattern(); };
+}
+async function startCamera(deviceId){
+  if (!navigator.mediaDevices?.getUserMedia){ status('This browser has no camera access here. It needs a secure (https or local file) page in Chrome, Edge or Safari.', 'err'); return; }
+  status('Waiting for camera permission…');
+  try {
+    const v = {width:{ideal:1920}, height:{ideal:1080}, frameRate:{ideal:60}};
+    if (deviceId) v.deviceId = {exact:deviceId};
+    const s = await navigator.mediaDevices.getUserMedia({video:v, audio:false});
+    await attach(s, 'Live');
+    await listDevices(s.getVideoTracks()[0].getSettings().deviceId);
+  } catch(e){ status(explain(e, 'Camera access'), 'err'); }
+}
+async function listDevices(cur){
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  const sel = $('devSel'); sel.textContent = '';
+  devs.forEach((d,i) => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || `Video input ${i+1}`; o.selected = d.deviceId === cur; sel.append(o); });
+  sel.hidden = devs.length < 2;
+}
+$('devSel').onchange = e => startCamera(e.target.value);
+$('camBtn').onclick = () => startCamera($('devSel').hidden ? undefined : $('devSel').value);
+$('scrBtn').onclick = async () => {
+  if (!navigator.mediaDevices?.getDisplayMedia){ status('Screen capture isn’t supported in this browser (iPad and iPhone Safari don’t offer it). Use a laptop browser, or a capture card.', 'err'); return; }
+  try { await attach(await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:60}}, audio:false}), 'Screen'); }
+  catch(e){ if (e.name === 'NotAllowedError' && !inFrame) status('Screen sharing was cancelled.'); else status(explain(e, 'Screen capture'), 'err'); }
+};
+$('tpBtn').onclick = useTestPattern;
+if (navigator.mediaDevices?.addEventListener) navigator.mediaDevices.addEventListener('devicechange', () => { if (stream) listDevices($('devSel').value); });
+
+/* ---------- toolbar ---------- */
+function setHold(on){
+  holding = on; $('holdBtn').setAttribute('aria-pressed', on);
+  if (on){ hold.width = src.w; hold.height = src.h; hold.getContext('2d').drawImage(src.el, 0, 0, src.w, src.h); }
+  document.querySelectorAll('.hold-tag').forEach(t => t.hidden = !on);
+  dirty = true;
+}
+$('holdBtn').onclick = () => setHold(!holding);
+$('fsBtn').onclick = () => {
+  const d = document, el = d.documentElement;
+  if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+  else { const f = el.requestFullscreen || el.webkitRequestFullscreen; if (f) Promise.resolve(f.call(el)).catch(() => {}); }
+};
+$('layoutGrp').onclick = e => { const b = e.target.closest('button'); if (b){ S.n = +b.dataset.n; save(); buildGrid(); } };
+const bindSet = (id, key, conv) => { const el = $(id); el.value = S[key]; el.oninput = () => { S[key] = conv(el.value); save(); dirty = true; }; };
+bindSet('bright','bright',Number); bindSet('scale','scale',String); bindSet('vzoom','vzoom',Number); bindSet('qual','q',Number);
+$('skinBtn').setAttribute('aria-pressed', S.skin);
+$('skinBtn').onclick = () => { S.skin = !S.skin; $('skinBtn').setAttribute('aria-pressed', S.skin); save(); dirty = true; };
+addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || /SELECT|INPUT/.test(e.target.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'h') setHold(!holding);
+  else if (k === 'f') $('fsBtn').click();
+  else if ('1246'.includes(k) && k.length === 1){ S.n = +k; save(); buildGrid(); }
+});
+
+/* ---------- grid ---------- */
+let slots = [];
+const ro = new ResizeObserver(ents => { ents.forEach(en => { const s = slots.find(x => x.well === en.target); if (!s) return; const d = Math.min(devicePixelRatio || 1, 2); s.cv.width = Math.max(1, Math.round(en.contentRect.width*d)); s.cv.height = Math.max(1, Math.round(en.contentRect.height*d)); s.d = d; }); dirty = true; });
+function buildGrid(){
+  ro.disconnect();
+  const g = $('grid'); g.dataset.n = S.n; g.textContent = '';
+  document.querySelectorAll('#layoutGrp button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.n === S.n));
+  slots = [];
+  for (let i=0; i<S.n; i++){
+    const el = document.createElement('section'); el.className = 'slot';
+    el.innerHTML = `<header><select aria-label="Scope ${i+1}">${Object.entries(TYPES).map(([k,v]) => `<option value="${k}">${v}</option>`).join('')}</select><span class="hold-tag" ${holding?'':'hidden'}>HOLD</span></header><div class="well"><canvas></canvas></div>`;
+    g.append(el);
+    const s = {el, well:el.querySelector('.well'), cv:el.querySelector('canvas'), d:1};
+    s.ctx = s.cv.getContext('2d');
+    const sel = el.querySelector('select'); sel.value = S.slots[i] || DEFAULT_SLOTS[i];
+    sel.onchange = () => { S.slots[i] = sel.value; save(); dirty = true; };
+    slots.push(s); ro.observe(s.well);
+  }
+  dirty = true;
+}
+
+/* ---------- analysis ---------- */
+const ac = document.createElement('canvas'), actx = ac.getContext('2d', {willReadFrequently:true});
+let AW = 0, AH = 0, px = null, LW, RW, GW, BW, VC, VR, VG, VB;
+const HS = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+const VN = 256, NB = [-1, 1, -VN, VN];
+let BC, BR, BG, BB;
+function alloc(){
+  AW = S.q; AH = Math.max(40, Math.min(Math.round(AW*1.2), Math.round(AW*src.h/src.w)));
+  ac.width = AW; ac.height = AH;
+  LW = new Uint16Array(AW*256); RW = new Uint16Array(AW*256); GW = new Uint16Array(AW*256); BW = new Uint16Array(AW*256);
+  BC = new Float32Array(VN*VN); BR = new Float32Array(VN*VN); BG = new Float32Array(VN*VN); BB = new Float32Array(VN*VN);
+  VC = new Uint32Array(VN*VN); VR = new Float32Array(VN*VN); VG = new Float32Array(VN*VN); VB = new Float32Array(VN*VN);
+}
+let stats = {};
+function analyze(){
+  const want = AW !== S.q || AH !== Math.max(40, Math.min(Math.round(S.q*1.2), Math.round(S.q*src.h/src.w)));
+  if (want || !LW) alloc();
+  actx.drawImage(holding ? hold : src.el, 0, 0, AW, AH);
+  px = actx.getImageData(0, 0, AW, AH).data;
+  const used = new Set(slots.map((s,i) => S.slots[i]));
+  const nW = used.has('wave') || used.has('peaks'), nR = used.has('overlay') || used.has('parade'), nV = used.has('vec');
+  HS.forEach(h => h.fill(0));
+  if (nW) LW.fill(0);
+  if (nR){ RW.fill(0); GW.fill(0); BW.fill(0); }
+  if (nV){ VC.fill(0); VR.fill(0); VG.fill(0); VB.fill(0); }
+  const vs = 230*S.vzoom;
+  let hi = 0, lo = 0, sum = 0, mn = 255, mx = 0;
+  for (let y=0, i=0; y<AH; y++) for (let x=0; x<AW; x++, i+=4){
+    const r = px[i], g = px[i+1], b = px[i+2], l = (r*54 + g*183 + b*19) >> 8;
+    HS[0][r]++; HS[1][g]++; HS[2][b]++; HS[3][l]++;
+    sum += l; if (l < mn) mn = l; if (l > mx) mx = l;
+    if (r >= 254 || g >= 254 || b >= 254) hi++;
+    if (r <= 1 && g <= 1 && b <= 1) lo++;
+    if (nW) LW[(255-l)*AW + x]++;
+    if (nR){ RW[(255-r)*AW + x]++; GW[(255-g)*AW + x]++; BW[(255-b)*AW + x]++; }
+    if (nV){
+      const cb = (-29.2*r - 98.3*g + 127.5*b)/65025, cr = (127.5*r - 115.8*g - 11.7*b)/65025;
+      const vx = Math.round(128 + cb*vs), vy = Math.round(128 - cr*vs);
+      if (vx >= 0 && vy >= 0 && vx < VN && vy < VN){ const j = vy*VN + vx; VC[j]++; VR[j] += r; VG[j] += g; VB[j] += b; }
+    }
+  }
+  const n = AW*AH;
+  stats = {avg:sum/n, mn, mx, hi:hi/n*100, lo:lo/n*100};
+}
+
+/* ---------- drawing ---------- */
+const off = document.createElement('canvas'), ox = off.getContext('2d');
+let imgCache = null;
+function img(w, h){ if (!imgCache || imgCache.width !== w || imgCache.height !== h) imgCache = new ImageData(w, h); return imgCache; }
+function blit(im, ctx, x, y, w, h){ if (off.width !== im.width || off.height !== im.height){ off.width = im.width; off.height = im.height; } ox.putImageData(im, 0, 0); ctx.imageSmoothingEnabled = true; ctx.drawImage(off, x, y, w, h); }
+const K = () => S.bright * 90 / AH;
+function waveImage(arrs, cols){
+  const im = img(AW, 256), d = im.data, k = K();
+  for (let j=0; j<AW*256; j++){
+    let R = 0, G = 0, B = 0;
+    for (let c=0; c<arrs.length; c++){ const n = arrs[c][j]; if (n){ const f = 1 - Math.exp(-n*k); R += cols[c][0]*f; G += cols[c][1]*f; B += cols[c][2]*f; } }
+    const o = j*4; d[o] = R; d[o+1] = G; d[o+2] = B; d[o+3] = 255;
+  }
+  return im;
+}
+function ticks(){
+  if (S.scale === '10') return [[0,'0'],[64,'64',1],[512,'512'],[940,'940',1],[1023,'1023']].map(([v,l,legal]) => [v/1023, l, legal]);
+  if (S.scale === 'ire') return [0,20,40,60,80,100].map(v => [v/100, String(v)]);
+  return [0,25,50,75,100].map(v => [v/100, String(v)]);
+}
+function graticule(ctx, x, y, w, h, d, labels){
+  ctx.font = `${12*d}px Inter,sans-serif`; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.lineWidth = d;
+  ticks().forEach(([f, l, legal]) => {
+    const yy = Math.round(y + h - f*h) + .5;
+    ctx.setLineDash(legal ? [4*d, 4*d] : []);
+    ctx.strokeStyle = legal ? 'rgba(255,107,74,.6)' : 'rgba(255,255,255,.16)';
+    ctx.beginPath(); ctx.moveTo(x, yy); ctx.lineTo(x + w, yy); ctx.stroke();
+    if (labels){ ctx.fillStyle = '#9d9da6'; ctx.fillText(l, x - 5*d, yy); }
+  });
+  ctx.setLineDash([]);
+}
+const CW = [200,255,210], CR = [255,80,80], CG = [70,225,110], CB = [90,140,255];
+function plotRect(s){ const d = s.d, ml = 34*d; return [ml, 8*d, s.cv.width - ml - 6*d, s.cv.height - 16*d]; }
+function drawWave(s){ const [x,y,w,h] = plotRect(s); blit(waveImage([LW],[CW]), s.ctx, x, y, w, h); graticule(s.ctx, x, y, w, h, s.d, true); }
+function drawOverlay(s){ const [x,y,w,h] = plotRect(s); blit(waveImage([RW,GW,BW],[CR,CG,CB]), s.ctx, x, y, w, h); graticule(s.ctx, x, y, w, h, s.d, true); }
+function drawParade(s){
+  const [x,y,w,h] = plotRect(s), gap = 4*s.d, pw = (w - 2*gap)/3;
+  [[RW,CR],[GW,CG],[BW,CB]].forEach(([a,c],i) => { const px0 = x + i*(pw + gap); blit(waveImage([a],[c]), s.ctx, px0, y, pw, h); graticule(s.ctx, px0, y, pw, h, s.d, i === 0); });
+}
+const yuv = (r,g,b) => [-.1146*r - .3854*g + .5*b, .5*r - .4542*g - .0458*b];
+const TARGETS = [['R',1,0,0],['Yl',1,1,0],['G',0,1,0],['Cy',0,1,1],['B',0,0,1],['Mg',1,0,1]];
+function drawVec(s){
+  const {ctx, cv, d} = s, W = cv.width, H = cv.height, Sz = Math.min(W, H) - 10*d, x0 = (W - Sz)/2, y0 = (H - Sz)/2, cx = W/2, cy = H/2, k = Sz/VN, vs = 230*S.vzoom;
+  const im = img(VN, VN), dd = im.data, kk = S.bright * .5;
+  for (let j=0; j<VN*VN; j++){ BC[j] = VC[j]; BR[j] = VR[j]; BG[j] = VG[j]; BB[j] = VB[j]; }
+  for (let y=1; y<VN-1; y++) for (let x=1; x<VN-1; x++){
+    const j = y*VN + x, n = VC[j]; if (!n) continue;
+    for (const o of NB){ const q = j + o; BC[q] += n*.5; BR[q] += VR[j]*.5; BG[q] += VG[j]*.5; BB[q] += VB[j]*.5; }
+  }
+  for (let j=0; j<VN*VN; j++){
+    const n = BC[j], o = j*4;
+    if (!n){ dd[o] = dd[o+1] = dd[o+2] = 0; dd[o+3] = 255; continue; }
+    const r = BR[j]/n, g = BG[j]/n, b = BB[j]/n, m = Math.max(r, g, b, 40), f = (1 - Math.exp(-n*kk))*255;
+    dd[o] = (.4 + .6*r/m)*f; dd[o+1] = (.4 + .6*g/m)*f; dd[o+2] = (.4 + .6*b/m)*f; dd[o+3] = 255;
+  }
+  blit(im, ctx, x0, y0, Sz, Sz);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.strokeStyle = 'rgba(255,255,255,.2)'; ctx.lineWidth = d;
+  ctx.beginPath(); ctx.arc(cx, cy, Sz/2 - d, 0, 7); ctx.moveTo(x0, cy); ctx.lineTo(x0 + Sz, cy); ctx.moveTo(cx, y0); ctx.lineTo(cx, y0 + Sz); ctx.stroke();
+  if (S.skin){ const a = 123*Math.PI/180; ctx.strokeStyle = 'rgba(255,170,130,.55)'; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a)*Sz/2, cy - Math.sin(a)*Sz/2); ctx.stroke(); }
+  ctx.font = `${12*d}px Inter,sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  TARGETS.forEach(([lab, r, g, b]) => {
+    [.75, 1].forEach(lv => {
+      const [cb, cr] = yuv(r*lv, g*lv, b*lv), tx = cx + cb*vs*k, ty = cy - cr*vs*k, q = (lv < 1 ? 5 : 3)*d;
+      if (Math.hypot(tx - cx, ty - cy) > Sz/2) return;
+      ctx.strokeStyle = lv < 1 ? 'rgba(255,255,255,.5)' : 'rgba(255,255,255,.25)'; ctx.strokeRect(tx - q, ty - q, 2*q, 2*q);
+    });
+    const [lb, lr] = yuv(r, g, b), L = Math.hypot(lb, lr), rr = Sz/2 - 12*d;
+    ctx.fillStyle = '#9d9da6'; ctx.fillText(lab, cx + lb/L*rr, cy - lr/L*rr);
+  });
+  ctx.globalCompositeOperation = 'source-over';
+  if (S.vzoom > 1){ ctx.textAlign = 'left'; ctx.fillStyle = '#9d9da6'; ctx.fillText('2×', 8*d, 12*d); }
+}
+function drawHist(s){
+  const {ctx, cv, d} = s, W = cv.width, H = cv.height, m = 8*d, pw = W - 2*m, ph = H - 2*m;
+  let mx = 1; for (let c=0; c<3; c++) for (let i=2; i<254; i++) mx = Math.max(mx, HS[c][i]);
+  mx /= Math.sqrt(S.bright);
+  const X = i => m + i/255*pw, Y = v => m + ph - Math.min(1, v/mx)*ph;
+  ctx.strokeStyle = 'rgba(255,255,255,.1)'; ctx.lineWidth = d;
+  for (let q=1; q<4; q++){ ctx.beginPath(); ctx.moveTo(X(q*63.75) + .5, m); ctx.lineTo(X(q*63.75) + .5, m + ph); ctx.stroke(); }
+  ctx.globalCompositeOperation = 'lighter';
+  ['rgba(255,80,80,.55)','rgba(70,225,110,.55)','rgba(90,140,255,.55)'].forEach((col, c) => {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.moveTo(X(0), m + ph);
+    for (let i=0; i<256; i++) ctx.lineTo(X(i), Y(HS[c][i]));
+    ctx.lineTo(X(255), m + ph); ctx.fill();
+  });
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 1.2*d; ctx.beginPath();
+  for (let i=0; i<256; i++) i ? ctx.lineTo(X(i), Y(HS[3][i])) : ctx.moveTo(X(i), Y(HS[3][i]));
+  ctx.stroke();
+}
+function drawPeaks(s){
+  const {ctx, cv, d} = s, W = cv.width, H = cv.height, C = Math.min(AW, 160), R = 64, sx = AW / C;
+  const grid = new Float32Array(R*C);
+  for (let row=0; row<256; row++){ const lv = (255 - row) >> 2, base = row*AW; for (let x=0; x<AW; x++){ const n = LW[base + x]; if (n) grid[lv*C + Math.min(C-1, (x/sx) | 0)] += n; } }
+  let gmax = 1; for (let j=0; j<grid.length; j++) if (grid[j] > gmax) gmax = grid[j];
+  const gain = Math.sqrt(S.bright);
+  const labels = [];
+  const ml = 30*d, mb = 14*d, depth = H*.5, hgt = H*.42;
+  ctx.lineWidth = Math.max(1, d*.9);
+  ctx.font = `${12*d}px Inter,sans-serif`; ctx.fillStyle = '#9d9da6'; ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+  for (let r=R-1; r>=0; r--){
+    const t = r/(R-1), shrink = 1 - .3*t, y0 = H - mb - t*depth, w = (W - ml - 8*d)*shrink, x0 = ml + (W - ml - 8*d - w)/2, hs = hgt*shrink;
+    ctx.beginPath(); ctx.moveTo(x0, y0);
+    for (let c=0; c<C; c++){ const h = Math.min(1, Math.sqrt(grid[r*C + c]/gmax)*gain); ctx.lineTo(x0 + c/(C-1)*w, y0 - h*hs); }
+    ctx.lineTo(x0 + w, y0); ctx.closePath();
+    ctx.fillStyle = '#000'; ctx.fill();
+    const li = 35 + 55*t;
+    ctx.strokeStyle = `hsl(${150 - 110*t},70%,${li}%)`; ctx.stroke();
+    if (r === 0 || r === R-1 || r === ((R-1)/2 | 0)) labels.push([r === 0 ? '0' : r === R-1 ? '100' : '50', x0 - 4*d, y0]);
+  }
+  ctx.fillStyle = '#9d9da6'; labels.forEach(([l, x, y]) => ctx.fillText(l, x, y));
+}
+function drawPic(s){
+  const {ctx, cv} = s, el = holding ? hold : src.el, sc = Math.min(cv.width/src.w, cv.height/src.h), w = src.w*sc, h = src.h*sc;
+  ctx.drawImage(el, (cv.width - w)/2, (cv.height - h)/2, w, h);
+}
+const DRAW = {pic:drawPic, wave:drawWave, overlay:drawOverlay, parade:drawParade, vec:drawVec, hist:drawHist, peaks:drawPeaks};
+function drawAll(){
+  slots.forEach((s, i) => { s.ctx.fillStyle = '#000'; s.ctx.fillRect(0, 0, s.cv.width, s.cv.height); try { DRAW[S.slots[i]](s); } catch(e){} });
+  const pct = v => (v/2.55).toFixed(0) + '%';
+  $('sAvg').textContent = pct(stats.avg); $('sMinMax').textContent = `${pct(stats.mn)} / ${pct(stats.mx)}`;
+  $('sHi').textContent = stats.hi.toFixed(1) + '%'; $('sLo').textContent = stats.lo.toFixed(1) + '%';
+  $('sHi').classList.toggle('warn', stats.hi > 1); $('sLo').classList.toggle('warn', stats.lo > 1);
+}
+
+/* ---------- loop ---------- */
+let frames = 0, fpsT = performance.now();
+function tick(now){
+  let fresh = false;
+  if (src.live && !holding && vid.readyState >= 2 && vid.currentTime !== lastVT){ lastVT = vid.currentTime; fresh = true; }
+  if (fresh || dirty){ dirty = false; try { analyze(); drawAll(); frames++; } catch(e){ status('Scope error: ' + e.message, 'err'); } }
+  if (now - fpsT > 1000){ $('sFps').textContent = src.live && !holding ? Math.round(frames*1000/(now - fpsT)) + ' fps' : 'idle'; frames = 0; fpsT = now; }
+  requestAnimationFrame(tick);
+}
+buildGrid(); useTestPattern(); requestAnimationFrame(tick);
+}
+</script>
+
+</body></html>
