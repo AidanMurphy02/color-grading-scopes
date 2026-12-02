@@ -1,0 +1,888 @@
+'use strict';
+
+// ============ storage (IndexedDB: survives reloads, holds receipt files) ============
+const DB = (() => {
+  let dbp;
+  function open() {
+    if (!dbp) dbp = new Promise((res, rej) => {
+      const req = indexedDB.open('finances', 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('kv');
+        req.result.createObjectStore('files');
+      };
+      req.onsuccess = () => res(req.result);
+      req.onerror = () => rej(req.error);
+    });
+    return dbp;
+  }
+  async function tx(store, mode, fn) {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction(store, mode);
+      const r = fn(t.objectStore(store));
+      t.oncomplete = () => res(r && 'result' in r ? r.result : undefined);
+      t.onerror = () => rej(t.error);
+    });
+  }
+  return {
+    get: (k) => tx('kv', 'readonly', (s) => s.get(k)),
+    set: (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k)),
+    getFile: (id) => tx('files', 'readonly', (s) => s.get(id)),
+    putFile: (id, f) => tx('files', 'readwrite', (s) => s.put(f, id)),
+    delFile: (id) => tx('files', 'readwrite', (s) => s.delete(id)),
+    allFiles: () => tx('files', 'readonly', (s) => s.getAll()),
+    allFileKeys: () => tx('files', 'readonly', (s) => s.getAllKeys()),
+    clearAll: async () => { await tx('kv', 'readwrite', (s) => s.clear()); await tx('files', 'readwrite', (s) => s.clear()); },
+  };
+})();
+
+// ============ state ============
+const CATEGORIES = [
+  'Equipment & gear', 'Software & subscriptions', 'Computer & tech', 'Home office', 'Internet & phone',
+  'Vehicle mileage', 'Travel', 'Meals (50%)', 'Advertising & marketing', 'Contract labor',
+  'Professional services', 'Education & training', 'Insurance', 'Office supplies', 'Rent & studio',
+  'Bank & payment fees', 'Other',
+];
+
+const DEFAULT_STATE = {
+  invoices: [],
+  expenses: [],
+  settings: {
+    year: new Date().getFullYear(),
+    filingStatus: 'single',
+    stateRate: 0,
+    otherIncome: 0,
+    w2Wages: 0,
+    withholding: 0,
+    estimatedPaid: 0,
+    includePending: true,
+    mileageRate: 0.725,
+    defaultRate: '',
+  },
+};
+
+let S = structuredClone(DEFAULT_STATE);
+let saveTimer;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => DB.set('state', S).catch((e) => toast('Could not save: ' + e.message, true)), 150);
+}
+
+// ============ utils ============
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const money = (n) => fmt.format(Number(n) || 0);
+const money0 = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(Number(n) || 0);
+const pct = (n) => `${(n * 100).toFixed(1)}%`;
+const num = (v) => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
+const round2 = (n) => Math.round(n * 100) / 100;
+const today = () => new Date().toISOString().slice(0, 10);
+const yearOf = (d) => (d ? Number(String(d).slice(0, 4)) : null);
+const prettyDate = (d) => {
+  if (!d) return '—';
+  const [y, m, dd] = d.split('-').map(Number);
+  return new Date(y, m - 1, dd).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+};
+const daysSince = (d) => Math.floor((Date.now() - new Date(d + 'T00:00:00').getTime()) / 86400000);
+
+function toast(msg, bad) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (bad ? ' bad' : '');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => (t.className = 'toast'), 3200);
+}
+
+// ============ derived numbers ============
+const invAmount = (i) => (i.hours !== '' && i.hours != null && i.rate !== '' && i.rate != null && !i.flat)
+  ? round2(num(i.hours) * num(i.rate)) : num(i.amount);
+
+const year = () => Number(S.settings.year);
+// Invoices for the selected year: by the invoice date (or paid date when there's no invoice date).
+const invoicesInYear = () => S.invoices.filter((i) => yearOf(i.date || i.paidDate) === year());
+// Taxable income is cash-basis: counted in the year the money arrived.
+const paidInYear = () => S.invoices.filter((i) => i.status === 'paid' && yearOf(i.paidDate || i.date) === year());
+const pendingInYear = () => S.invoices.filter((i) => i.status !== 'paid' && yearOf(i.date) === year());
+const expensesInYear = () => S.expenses.filter((e) => yearOf(e.date) === year());
+
+function expDeductible(e) {
+  let base = e.category === 'Vehicle mileage' ? num(e.miles) * num(S.settings.mileageRate) : num(e.amount);
+  base *= (e.businessPct === '' || e.businessPct == null ? 100 : num(e.businessPct)) / 100;
+  if (e.category === 'Meals (50%)') base *= 0.5;
+  return round2(base);
+}
+
+function totals() {
+  const paid = paidInYear().reduce((a, i) => a + invAmount(i), 0);
+  const pending = pendingInYear().reduce((a, i) => a + invAmount(i), 0);
+  const writeoffs = expensesInYear().reduce((a, e) => a + expDeductible(e), 0);
+  const gross = paid + (S.settings.includePending ? pending : 0);
+  const st = S.settings;
+  const tax = estimateTax({
+    year: year(), filingStatus: st.filingStatus,
+    grossIncome: gross, expenses: writeoffs,
+    otherIncome: num(st.otherIncome), w2Wages: num(st.w2Wages),
+    stateRate: num(st.stateRate), withholding: num(st.withholding), estimatedPaid: num(st.estimatedPaid),
+  });
+  return { paid, pending, writeoffs, gross, tax };
+}
+
+// ============ navigation ============
+function showTab(name) {
+  $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  $$('.panel').forEach((p) => (p.hidden = p.id !== `panel-${name}`));
+  history.replaceState(null, '', '#' + name);
+  render();
+  window.scrollTo(0, 0);
+}
+
+function render() {
+  renderYearSelect();
+  renderOverview();
+  renderInvoices();
+  renderTaxes();
+  renderExpenses();
+}
+
+function renderYearSelect() {
+  const ys = new Set([new Date().getFullYear(), year()]);
+  S.invoices.forEach((i) => { const y = yearOf(i.date || i.paidDate); if (y) ys.add(y); });
+  S.expenses.forEach((e) => { const y = yearOf(e.date); if (y) ys.add(y); });
+  const sel = $('#yearSelect');
+  const sorted = [...ys].sort((a, b) => b - a);
+  sel.innerHTML = sorted.map((y) => `<option ${y === year() ? 'selected' : ''}>${y}</option>`).join('');
+}
+
+// ============ overview ============
+function renderOverview() {
+  const t = totals();
+  $('#ov-tiles').innerHTML = `
+    ${tile('Paid to you', money(t.paid), `${paidInYear().length} invoice${paidInYear().length === 1 ? '' : 's'} paid in ${year()}`)}
+    ${tile('Waiting on', money(t.pending), `${pendingInYear().length} pending`, t.pending > 0 ? 'warn' : '')}
+    ${tile('Write-offs', money(t.writeoffs), `${expensesInYear().length} expense${expensesInYear().length === 1 ? '' : 's'}`)}
+    ${tile('Estimated tax', money(t.tax.total), t.tax.net > 0 ? `≈ ${pct(t.tax.effectiveOnBusiness)} of profit` : 'no profit yet')}
+    ${tile('Kept after tax', money(Math.max(0, t.gross - t.writeoffs - t.tax.total)), 'income − expenses − tax')}
+  `;
+  const setAside = t.tax.net > 0 ? Math.ceil(t.tax.effectiveOnBusiness * 100) : 25;
+  $('#ov-setaside').innerHTML = `Set aside about <strong>${setAside}%</strong> of every payment for taxes.`;
+
+  // Monthly chart
+  const months = Array.from({ length: 12 }, () => ({ paid: 0, pending: 0 }));
+  paidInYear().forEach((i) => { const m = Number((i.paidDate || i.date).slice(5, 7)) - 1; if (m >= 0) months[m].paid += invAmount(i); });
+  pendingInYear().forEach((i) => { const m = Number(i.date.slice(5, 7)) - 1; if (m >= 0) months[m].pending += invAmount(i); });
+  renderChart($('#ov-chart'), months);
+
+  // Pending list
+  const pend = S.invoices.filter((i) => i.status !== 'paid').sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  $('#ov-pending').innerHTML = pend.length ? pend.slice(0, 8).map((i) => `
+      <li>
+        <div><strong>${esc(i.client || 'No client')}</strong> <span class="muted">${esc(i.number ? '#' + i.number : '')}</span>
+        <div class="muted small">${i.date ? `sent ${prettyDate(i.date)} · ${daysSince(i.date)} days ago` : 'no date'}</div></div>
+        <div class="right"><div class="amt">${money(invAmount(i))}</div>
+        <button class="btn tiny" data-markpaid="${i.id}">Mark paid</button></div>
+      </li>`).join('') + (pend.length > 8 ? `<li class="muted small">+ ${pend.length - 8} more</li>` : '')
+    : `<li class="empty">Nothing pending. Nice.</li>`;
+}
+
+function tile(label, value, sub, cls = '') {
+  return `<div class="tile ${cls}"><div class="tile-label">${label}</div><div class="tile-value">${value}</div><div class="tile-sub">${esc(sub)}</div></div>`;
+}
+
+function renderChart(el, months) {
+  const names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const max = Math.max(1, ...months.map((m) => m.paid + m.pending));
+  const step = niceStep(max / 4);
+  const top = Math.ceil(max / step) * step;
+  const W = 640, H = 220, L = 52, R = 8, T = 10, B = 24;
+  const bw = (W - L - R) / 12;
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Income by month in ${year()}">`;
+  for (let v = 0; v <= top + 1e-6; v += step) {
+    s += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text class="axis" x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${shortMoney(v)}</text>`;
+  }
+  months.forEach((m, i) => {
+    const x = L + i * bw + 3, w = bw - 6;
+    const yPaid = y(m.paid), yTop = y(m.paid + m.pending);
+    const tip = `${names[i]} ${year()}: paid ${money(m.paid)}, pending ${money(m.pending)}`;
+    if (m.paid > 0) s += `<path class="bar-paid" d="${barPath(x, yPaid, w, y(0) - yPaid, m.pending > 0 ? 0 : 4)}"/>`;
+    if (m.pending > 0) s += `<path class="bar-pending" d="${barPath(x, yTop, w, Math.max(0, yPaid - yTop - (m.paid > 0 ? 2 : 0)), 4)}"/>`;
+    s += `<rect class="hit" x="${L + i * bw}" y="${T}" width="${bw}" height="${H - T - B}" data-tip="${esc(tip)}"><title>${esc(tip)}</title></rect>`;
+    s += `<text class="axis" x="${x + w / 2}" y="${H - 6}" text-anchor="middle">${names[i]}</text>`;
+  });
+  s += `<line class="baseline" x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}"/></svg>`;
+  el.innerHTML = s;
+  // table view for accessibility
+  $('#ov-chart-table').innerHTML = `<table class="mini"><thead><tr><th>Month</th><th>Paid</th><th>Pending</th></tr></thead><tbody>${months.map((m, i) => `<tr><td>${names[i]}</td><td>${money(m.paid)}</td><td>${money(m.pending)}</td></tr>`).join('')}</tbody></table>`;
+}
+// bar with rounded top corners only, anchored at baseline
+function barPath(x, y, w, h, r) {
+  if (h <= 0) return '';
+  r = Math.min(r, h, w / 2);
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+}
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (raw <= m * p) return m * p;
+  return 10 * p;
+}
+const shortMoney = (v) => (v >= 1000 ? `$${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : `$${v}`);
+
+// ============ invoices ============
+let invFilter = 'all';
+let invSearch = '';
+
+function renderInvoices() {
+  const list = invoicesInYear()
+    .filter((i) => invFilter === 'all' || (invFilter === 'paid' ? i.status === 'paid' : i.status !== 'paid'))
+    .filter((i) => !invSearch || `${i.client} ${i.number} ${i.description}`.toLowerCase().includes(invSearch))
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const all = invoicesInYear();
+  const sum = (arr) => arr.reduce((a, i) => a + invAmount(i), 0);
+  const hours = all.reduce((a, i) => a + num(i.hours), 0);
+  $('#inv-summary').innerHTML = `
+    <span>Invoiced in ${year()}: <strong>${money(sum(all))}</strong></span>
+    <span>Paid: <strong>${money(sum(all.filter((i) => i.status === 'paid')))}</strong></span>
+    <span>Pending: <strong class="warn-text">${money(sum(all.filter((i) => i.status !== 'paid')))}</strong></span>
+    <span>Hours: <strong>${hours.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></span>`;
+
+  $('#inv-rows').innerHTML = list.length ? list.map((i) => `
+    <tr>
+      <td data-l="Date">${prettyDate(i.date)}</td>
+      <td data-l="Invoice">${esc(i.number || '—')}</td>
+      <td data-l="Client"><strong>${esc(i.client || '—')}</strong>${i.description ? `<div class="muted small">${esc(i.description)}</div>` : ''}</td>
+      <td data-l="Hours" class="num">${i.hours !== '' && i.hours != null ? num(i.hours) : '—'}</td>
+      <td data-l="Rate" class="num">${i.rate !== '' && i.rate != null ? money(i.rate) : '—'}</td>
+      <td data-l="Amount" class="num"><strong>${money(invAmount(i))}</strong></td>
+      <td data-l="Status">${i.status === 'paid'
+        ? `<span class="pill paid">✓ Paid</span><div class="muted small">${i.paidDate ? prettyDate(i.paidDate) : ''}</div>`
+        : `<span class="pill pending">● Pending</span><div><button class="btn tiny" data-markpaid="${i.id}">Mark paid</button></div>`}</td>
+      <td class="actions">
+        ${i.fileId ? `<button class="icon" title="View attached file" data-viewfile="${i.fileId}">📎</button>` : ''}
+        <button class="icon" title="Edit" data-editinv="${i.id}">✎</button>
+        <button class="icon" title="Delete" data-delinv="${i.id}">🗑</button>
+      </td>
+    </tr>`).join('')
+    : `<tr><td colspan="8" class="empty">No ${invFilter === 'all' ? '' : invFilter + ' '}invoices for ${year()} yet. Add one above, or bring in your old ones on the Import tab.</td></tr>`;
+
+  const clients = [...new Set(S.invoices.map((i) => i.client).filter(Boolean))].sort();
+  $('#clientList').innerHTML = clients.map((c) => `<option value="${esc(c)}">`).join('');
+}
+
+function invFormCalc() {
+  const f = $('#invForm');
+  const h = f.hours.value, r = f.rate.value;
+  const out = $('#inv-calc');
+  if (h !== '' && r !== '') {
+    out.innerHTML = `${num(h)} hrs × ${money(r)} = <strong>${money(num(h) * num(r))}</strong>`;
+    f.amount.value = round2(num(h) * num(r));
+    f.amount.readOnly = true;
+  } else {
+    out.innerHTML = 'Enter hours and rate, or type a flat amount.';
+    f.amount.readOnly = false;
+  }
+}
+
+function resetInvForm() {
+  const f = $('#invForm');
+  f.reset();
+  f.id.value = '';
+  f.date.value = today();
+  if (S.settings.defaultRate) f.rate.value = S.settings.defaultRate;
+  $('#inv-paiddate-wrap').hidden = true;
+  $('#invSubmit').textContent = 'Add invoice';
+  $('#invCancel').hidden = true;
+  invFormCalc();
+}
+
+function nextInvoiceNumber() {
+  const nums = S.invoices.map((i) => String(i.number || '')).map((n) => n.match(/^(.*?)(\d+)$/)).filter(Boolean);
+  if (!nums.length) return '';
+  nums.sort((a, b) => Number(b[2]) - Number(a[2]));
+  const [, prefix, d] = nums[0];
+  return prefix + String(Number(d) + 1).padStart(d.length, '0');
+}
+
+function submitInvoice(e) {
+  e.preventDefault();
+  const f = e.target;
+  const inv = {
+    id: f.id.value || uid(),
+    client: f.client.value.trim(),
+    number: f.number.value.trim(),
+    date: f.date.value,
+    description: f.description.value.trim(),
+    hours: f.hours.value === '' ? '' : num(f.hours.value),
+    rate: f.rate.value === '' ? '' : num(f.rate.value),
+    amount: num(f.amount.value),
+    status: f.status.value,
+    paidDate: f.status.value === 'paid' ? (f.paidDate.value || today()) : '',
+  };
+  if (!inv.amount && !(inv.hours && inv.rate)) { toast('Add hours and rate, or an amount.', true); return; }
+  inv.amount = invAmount(inv);
+  const existing = S.invoices.find((i) => i.id === inv.id);
+  if (existing) Object.assign(existing, inv); else S.invoices.push(inv);
+  if (inv.rate) S.settings.defaultRate = inv.rate;
+  save();
+  toast(existing ? 'Invoice updated' : `Invoice added — ${money(inv.amount)}`);
+  resetInvForm();
+  render();
+}
+
+function editInvoice(id) {
+  const i = S.invoices.find((x) => x.id === id);
+  if (!i) return;
+  showTab('invoices');
+  const f = $('#invForm');
+  for (const k of ['client', 'number', 'date', 'description', 'hours', 'rate', 'amount', 'status', 'paidDate']) f[k].value = i[k] ?? '';
+  f.id.value = i.id;
+  $('#inv-paiddate-wrap').hidden = i.status !== 'paid';
+  $('#invSubmit').textContent = 'Save changes';
+  $('#invCancel').hidden = false;
+  invFormCalc();
+  f.scrollIntoView({ behavior: 'smooth' });
+  f.client.focus();
+}
+
+async function markPaid(id) {
+  const i = S.invoices.find((x) => x.id === id);
+  if (!i) return;
+  const d = await askDate(`When did ${i.client || 'the client'} pay ${money(invAmount(i))}?`);
+  if (!d) return;
+  i.status = 'paid';
+  i.paidDate = d;
+  save();
+  toast(`Marked paid — ${money(invAmount(i))}`);
+  render();
+}
+
+function askDate(message) {
+  return new Promise((resolve) => {
+    const dlg = $('#dateDialog');
+    $('#dateDialogMsg').textContent = message;
+    $('#dateDialogInput').value = today();
+    dlg.showModal();
+    dlg.onclose = () => resolve(dlg.returnValue === 'ok' ? $('#dateDialogInput').value || today() : null);
+  });
+}
+
+async function deleteInvoice(id) {
+  const i = S.invoices.find((x) => x.id === id);
+  if (!i || !confirm(`Delete invoice ${i.number ? '#' + i.number + ' ' : ''}for ${i.client || 'no client'} (${money(invAmount(i))})?`)) return;
+  S.invoices = S.invoices.filter((x) => x.id !== id);
+  if (i.fileId && !S.invoices.some((x) => x.fileId === i.fileId)) await DB.delFile(i.fileId);
+  save();
+  render();
+}
+
+// ============ taxes ============
+function renderTaxes() {
+  const t = totals();
+  const x = t.tax;
+  const st = S.settings;
+  const f = $('#taxSettings');
+  for (const k of ['filingStatus', 'stateRate', 'otherIncome', 'w2Wages', 'withholding', 'estimatedPaid', 'mileageRate']) {
+    if (document.activeElement !== f[k]) f[k].value = st[k];
+  }
+  f.includePending.checked = !!st.includePending;
+
+  $('#tax-headline').innerHTML = `
+    <div class="hero-label">Estimated ${year()} tax bill</div>
+    <div class="hero-value">${money0(x.total)}</div>
+    <div class="hero-sub">${x.paid > 0
+      ? (x.remaining > 0 ? `You've paid ${money0(x.paid)} — about <strong>${money0(x.remaining)}</strong> still to go.` : `You've paid ${money0(x.paid)} — you may be <strong>overpaid by ${money0(-x.remaining)}</strong>.`)
+      : `Based on ${money0(t.gross)} income${st.includePending && t.pending ? ' (including pending)' : ''} and ${money0(t.writeoffs)} in write-offs.`}</div>
+    ${!x.exactYear ? `<div class="note">Using ${x.usedYear} tax tables for ${year()} — update when the IRS publishes new numbers.</div>` : ''}`;
+
+  const row = (label, value, cls = '', hint = '') => `<tr class="${cls}"><td>${label}${hint ? `<div class="muted small">${hint}</div>` : ''}</td><td class="num">${value}</td></tr>`;
+  $('#tax-breakdown').innerHTML = `
+    ${row('Paid invoices', money(t.paid))}
+    ${st.includePending ? row('Pending invoices', money(t.pending), '', 'Counted because “include pending” is on') : ''}
+    ${row('Write-offs', '− ' + money(t.writeoffs))}
+    ${row('Business profit', money(x.net + x.loss), 'sub')}
+    ${row('Self-employment tax', money(x.seTax), '', `15.3% Social Security + Medicare on 92.35% of profit${x.ssTax < x.seBase * 0.124 - 1 ? ' (Social Security capped)' : ''}`)}
+    ${x.addlMedicare ? row('Additional Medicare tax', money(x.addlMedicare), '', '0.9% over the threshold') : ''}
+    ${num(st.otherIncome) ? row('Other income (W-2 etc.)', money(num(st.otherIncome))) : ''}
+    ${row('Half of SE tax deduction', '− ' + money(x.halfSE))}
+    ${row('Standard deduction', '− ' + money(x.standard))}
+    ${row('Qualified business income deduction', '− ' + money(x.qbi), '', x.overQbiThreshold ? '⚠ Your income is above the QBI limit; this deduction may be smaller. Check with a tax pro.' : '20% of business profit')}
+    ${row('Taxable income', money(x.taxable), 'sub')}
+    ${row('Federal income tax', money(x.federalIncomeTax), '', `Top bracket: ${(x.marginal * 100).toFixed(0)}%`)}
+    ${num(st.stateRate) ? row(`State income tax (${num(st.stateRate)}%)`, money(x.stateTax)) : row('State income tax', '—', '', 'Add your state rate below')}
+    ${row('Estimated total tax', money(x.total), 'total')}
+    ${x.paid ? row('Already paid (withholding + estimates)', '− ' + money(x.paid)) : ''}
+    ${x.paid ? row(x.remaining >= 0 ? 'Still owed' : 'Possible refund', money(Math.abs(x.remaining)), 'total') : ''}
+  `;
+
+  // Quarterly payments
+  const qs = quarterlyDueDates(year());
+  const perQ = Math.max(0, (x.total - num(st.withholding)) / 4);
+  const t0 = today();
+  const nextIdx = qs.findIndex((q) => q.due >= t0);
+  $('#tax-quarters').innerHTML = qs.map((q, idx) => `
+    <li class="${q.due < t0 ? 'past' : ''} ${idx === nextIdx ? 'next' : ''}">
+      <div><strong>${q.label}</strong> <span class="muted small">${q.period}</span></div>
+      <div class="muted small">due ${prettyDate(q.due)}${idx === nextIdx ? ' · next' : ''}</div>
+      <div class="amt">${money0(perQ)}</div>
+    </li>`).join('');
+}
+
+function onTaxSettingChange(e) {
+  const el = e.target;
+  if (!el.name) return;
+  S.settings[el.name] = el.type === 'checkbox' ? el.checked : (el.tagName === 'SELECT' ? el.value : (el.value === '' ? 0 : num(el.value)));
+  save();
+  renderOverview();
+  renderTaxes();
+  renderExpenses();
+}
+
+// ============ write-offs ============
+const thumbURLs = new Map();
+
+async function renderExpenses() {
+  const list = expensesInYear().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const byCat = {};
+  list.forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + expDeductible(e); });
+  const totalW = list.reduce((a, e) => a + expDeductible(e), 0);
+  $('#exp-summary').innerHTML = `<span>Total write-offs in ${year()}: <strong>${money(totalW)}</strong></span>` +
+    Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([c, v]) => `<span class="chip">${esc(c)} <strong>${money0(v)}</strong></span>`).join('');
+
+  const needs = list.filter((e) => !(num(e.amount) || num(e.miles))).length;
+  $('#exp-needs').hidden = !needs;
+  $('#exp-needs').textContent = `${needs} receipt${needs === 1 ? ' needs' : 's need'} an amount — click ✎ to fill ${needs === 1 ? 'it' : 'them'} in.`;
+
+  $('#exp-rows').innerHTML = list.length ? list.map((e) => {
+    const missing = !(num(e.amount) || num(e.miles));
+    const amt = e.category === 'Vehicle mileage' ? `${num(e.miles)} mi` : money(e.amount);
+    return `
+    <tr class="${missing ? 'needs' : ''}">
+      <td class="thumbcell">${(e.fileIds || []).map((fid) => `<button class="thumb" data-viewfile="${fid}" data-thumb="${fid}" title="View receipt"></button>`).join('') || '<span class="muted small">—</span>'}</td>
+      <td data-l="Date">${prettyDate(e.date)}</td>
+      <td data-l="Vendor"><strong>${esc(e.vendor || (missing ? 'New receipt' : '—'))}</strong>${e.notes ? `<div class="muted small">${esc(e.notes)}</div>` : ''}</td>
+      <td data-l="Category">${esc(e.category)}${num(e.businessPct) && num(e.businessPct) < 100 ? `<div class="muted small">${num(e.businessPct)}% business</div>` : ''}</td>
+      <td data-l="Amount" class="num">${missing ? '<span class="warn-text">add amount</span>' : amt}</td>
+      <td data-l="Deductible" class="num"><strong>${money(expDeductible(e))}</strong></td>
+      <td class="actions">
+        <button class="icon" title="Edit" data-editexp="${e.id}">✎</button>
+        <button class="icon" title="Delete" data-delexp="${e.id}">🗑</button>
+      </td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="7" class="empty">No write-offs for ${year()} yet. Drop receipts above or type one in.</td></tr>`;
+
+  // Load thumbnails lazily
+  for (const btn of $$('[data-thumb]')) {
+    const id = btn.dataset.thumb;
+    let url = thumbURLs.get(id);
+    let type = thumbURLs.get(id + ':type');
+    if (!url) {
+      const f = await DB.getFile(id);
+      if (!f) { btn.textContent = '?'; continue; }
+      url = URL.createObjectURL(f.blob);
+      type = f.type || '';
+      thumbURLs.set(id, url); thumbURLs.set(id + ':type', type);
+      thumbURLs.set(id + ':name', f.name);
+    }
+    if (type.startsWith('image/') && !/heic|heif/.test(type)) btn.style.backgroundImage = `url("${url}")`;
+    else btn.textContent = type.includes('pdf') ? 'PDF' : 'FILE';
+  }
+}
+
+function expFormSync() {
+  const f = $('#expForm');
+  const isMiles = f.category.value === 'Vehicle mileage';
+  $('#exp-amount-wrap').hidden = isMiles;
+  $('#exp-miles-wrap').hidden = !isMiles;
+  $('#exp-mileage-note').textContent = isMiles ? `× ${money(S.settings.mileageRate)}/mile = ${money(num(f.miles.value) * num(S.settings.mileageRate))}` : '';
+  $('#exp-meals-note').hidden = f.category.value !== 'Meals (50%)';
+}
+
+let pendingExpFiles = [];
+function resetExpForm() {
+  const f = $('#expForm');
+  f.reset();
+  f.id.value = '';
+  f.date.value = today();
+  f.businessPct.value = 100;
+  pendingExpFiles = [];
+  $('#exp-attached').innerHTML = '';
+  $('#expSubmit').textContent = 'Add write-off';
+  $('#expCancel').hidden = true;
+  expFormSync();
+}
+
+async function submitExpense(e) {
+  e.preventDefault();
+  const f = e.target;
+  const id = f.id.value || uid();
+  const existing = S.expenses.find((x) => x.id === id);
+  const fileIds = existing ? [...(existing.fileIds || [])] : [];
+  for (const file of pendingExpFiles) fileIds.push(await storeFile(file));
+  const exp = {
+    id, date: f.date.value, vendor: f.vendor.value.trim(), category: f.category.value,
+    amount: f.amount.value === '' ? '' : num(f.amount.value),
+    miles: f.miles.value === '' ? '' : num(f.miles.value),
+    businessPct: f.businessPct.value === '' ? 100 : num(f.businessPct.value),
+    notes: f.notes.value.trim(), fileIds,
+  };
+  if (existing) Object.assign(existing, exp); else S.expenses.push(exp);
+  save();
+  toast(existing ? 'Write-off updated' : `Write-off added — ${money(expDeductible(exp))} deductible`);
+  resetExpForm();
+  render();
+}
+
+function editExpense(id) {
+  const x = S.expenses.find((e) => e.id === id);
+  if (!x) return;
+  const f = $('#expForm');
+  for (const k of ['date', 'vendor', 'category', 'amount', 'miles', 'businessPct', 'notes']) f[k].value = x[k] ?? '';
+  f.id.value = x.id;
+  pendingExpFiles = [];
+  $('#exp-attached').innerHTML = (x.fileIds || []).length ? `${x.fileIds.length} file${x.fileIds.length > 1 ? 's' : ''} attached · ` + x.fileIds.map((fid) => `<button type="button" class="linkbtn" data-viewfile="${fid}">view</button>`).join(' ') : '';
+  $('#expSubmit').textContent = 'Save changes';
+  $('#expCancel').hidden = false;
+  expFormSync();
+  f.scrollIntoView({ behavior: 'smooth' });
+  (num(x.amount) ? f.vendor : f.amount).focus();
+}
+
+async function deleteExpense(id) {
+  const x = S.expenses.find((e) => e.id === id);
+  if (!x || !confirm(`Delete ${x.vendor || 'this write-off'}${num(x.amount) ? ` (${money(x.amount)})` : ''}? Attached receipts are deleted too.`)) return;
+  S.expenses = S.expenses.filter((e) => e.id !== id);
+  for (const fid of x.fileIds || []) await DB.delFile(fid);
+  save();
+  render();
+}
+
+async function storeFile(file) {
+  const id = uid();
+  await DB.putFile(id, { id, name: file.name, type: file.type || guessType(file.name), blob: file, added: Date.now() });
+  return id;
+}
+const guessType = (n) => (/\.pdf$/i.test(n) ? 'application/pdf' : /\.(jpe?g)$/i.test(n) ? 'image/jpeg' : /\.png$/i.test(n) ? 'image/png' : /\.hei[cf]$/i.test(n) ? 'image/heic' : '');
+
+// Dropping receipts: each file becomes its own write-off with the file attached.
+async function addReceipts(files) {
+  files = [...files];
+  if (!files.length) return;
+  let added = 0, firstId = null;
+  for (const file of files) {
+    const guess = await Importers.readReceiptFile(file);
+    const id = uid();
+    const fileId = await storeFile(file);
+    S.expenses.push({
+      id, date: guess.date || today(), vendor: guess.vendor || file.name.replace(/\.[^.]+$/, ''),
+      category: 'Other', amount: guess.amount || '', miles: '', businessPct: 100, notes: '', fileIds: [fileId],
+    });
+    firstId ??= id;
+    added++;
+  }
+  save();
+  await renderExpenses();
+  renderOverview(); renderTaxes();
+  toast(`${added} receipt${added > 1 ? 's' : ''} added — check the amount and category.`);
+  if (added === 1) editExpense(firstId);
+}
+
+// ============ file viewer ============
+async function viewFile(id) {
+  const f = await DB.getFile(id);
+  if (!f) return toast('File not found', true);
+  const url = URL.createObjectURL(f.blob);
+  const dlg = $('#fileDialog');
+  $('#fileDialogName').textContent = f.name;
+  $('#fileDialogOpen').href = url;
+  $('#fileDialogOpen').download = f.name;
+  const body = $('#fileDialogBody');
+  if ((f.type || '').startsWith('image/')) body.innerHTML = `<img src="${url}" alt="${esc(f.name)}">`;
+  else if ((f.type || '').includes('pdf')) body.innerHTML = `<iframe src="${url}" title="${esc(f.name)}"></iframe>`;
+  else body.innerHTML = `<p class="muted">Preview not available. Use “Download” to open it.</p>`;
+  dlg.showModal();
+  dlg.onclose = () => setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ============ import ============
+let importBatch = { drafts: [], tables: [] };
+
+async function handleImportFiles(files) {
+  files = [...files];
+  if (!files.length) return;
+  $('#imp-status').textContent = `Reading ${files.length} file${files.length > 1 ? 's' : ''}…`;
+  const errors = [];
+  for (const file of files) {
+    const r = await Importers.readInvoiceFile(file);
+    if (r.error) { errors.push(`${file.name}: ${r.error}`); continue; }
+    for (const d of r.drafts) importBatch.drafts.push({ ...d, _id: uid(), _file: d.attachFile ? file : null, _include: true, status: d.status || $('#impDefaultStatus').value });
+    for (const t of r.tables) importBatch.tables.push({ ...t, _id: uid(), file: file.name, _file: file });
+  }
+  $('#imp-status').innerHTML = errors.length ? errors.map((e) => `<div class="err">⚠ ${esc(e)}</div>`).join('') : '';
+  renderImport();
+}
+
+function renderImport() {
+  const FIELDS = [['', '— ignore —'], ['date', 'Date'], ['number', 'Invoice #'], ['client', 'Client'], ['description', 'Description'], ['hours', 'Hours'], ['rate', 'Rate'], ['amount', 'Amount / total'], ['status', 'Paid? / status'], ['paidDate', 'Date paid']];
+  $('#imp-tables').innerHTML = importBatch.tables.map((t) => `
+    <div class="card inner">
+      <div class="row between"><div><strong>${esc(t.file)}</strong> <span class="muted">› ${esc(t.sheet)} · ${t.rows.length} rows</span></div>
+      <button class="btn tiny ghost" data-droptable="${t._id}">Remove</button></div>
+      <p class="muted small">Tell me what each column is (I guessed), then press “Use these rows”.</p>
+      <div class="scroll"><table class="maptable">
+        <thead><tr>${t.headers.map((h, ci) => `<th><div class="small">${esc(h || `Column ${ci + 1}`)}</div>
+          <select data-map="${t._id}" data-col="${ci}">${FIELDS.map(([v, l]) => `<option value="${v}" ${t.mapping[ci] === v ? 'selected' : ''}>${l}</option>`).join('')}</select></th>`).join('')}</tr></thead>
+        <tbody>${t.rows.slice(0, 5).map((r) => `<tr>${t.headers.map((_, ci) => `<td>${esc(cellPreview(r[ci]))}</td>`).join('')}</tr>`).join('')}
+        ${t.rows.length > 5 ? `<tr><td colspan="${t.headers.length}" class="muted small">…and ${t.rows.length - 5} more rows</td></tr>` : ''}</tbody>
+      </table></div>
+      <button class="btn" data-usetable="${t._id}">Use these rows</button>
+    </div>`).join('');
+
+  const d = importBatch.drafts;
+  $('#imp-review').hidden = !d.length;
+  $('#imp-count').textContent = `${d.filter((x) => x._include).length} of ${d.length} selected`;
+  $('#imp-rows').innerHTML = d.map((x) => {
+    const dup = isDuplicate(x);
+    return `
+    <tr class="${x._include ? '' : 'off'}">
+      <td><input type="checkbox" data-inc="${x._id}" ${x._include ? 'checked' : ''}></td>
+      <td><input type="date" data-f="date" data-id="${x._id}" value="${esc(x.date)}"></td>
+      <td><input data-f="number" data-id="${x._id}" value="${esc(x.number)}" size="6"></td>
+      <td><input data-f="client" data-id="${x._id}" value="${esc(x.client)}"></td>
+      <td><input type="number" step="any" data-f="hours" data-id="${x._id}" value="${esc(x.hours)}" class="w-num"></td>
+      <td><input type="number" step="any" data-f="rate" data-id="${x._id}" value="${esc(x.rate)}" class="w-num"></td>
+      <td><input type="number" step="any" data-f="amount" data-id="${x._id}" value="${esc(x.amount)}" class="w-num"></td>
+      <td><select data-f="status" data-id="${x._id}"><option value="paid" ${x.status === 'paid' ? 'selected' : ''}>Paid</option><option value="pending" ${x.status !== 'paid' ? 'selected' : ''}>Pending</option></select>
+        ${x.status === 'paid' ? `<input type="date" data-f="paidDate" data-id="${x._id}" value="${esc(x.paidDate || '')}" title="Date paid (blank = invoice date)">` : ''}</td>
+      <td class="muted small">${esc(x.source)}${dup ? '<div class="warn-text">possible duplicate</div>' : ''}${!x.amount ? '<div class="warn-text">no amount</div>' : ''}${!x.date ? '<div class="warn-text">no date</div>' : ''}</td>
+    </tr>`;
+  }).join('');
+}
+const cellPreview = (c) => (c instanceof Date ? c.toISOString().slice(0, 10) : c == null ? '' : String(c)).slice(0, 40);
+
+function isDuplicate(d) {
+  return S.invoices.some((i) => (d.number && i.number && String(i.number) === String(d.number) && Math.abs(invAmount(i) - num(d.amount)) < 0.01)
+    || (!d.number && i.date === d.date && i.client === d.client && Math.abs(invAmount(i) - num(d.amount)) < 0.01));
+}
+
+async function commitImport() {
+  const chosen = importBatch.drafts.filter((d) => d._include && (num(d.amount) || (num(d.hours) && num(d.rate))));
+  if (!chosen.length) return toast('Nothing selected with an amount.', true);
+  const fileIdFor = new Map();
+  for (const d of chosen) {
+    let fileId = '';
+    if (d._file) {
+      if (!fileIdFor.has(d._file)) fileIdFor.set(d._file, await storeFile(d._file));
+      fileId = fileIdFor.get(d._file);
+    }
+    const inv = {
+      id: uid(), client: d.client || '', number: String(d.number || ''), date: d.date || '',
+      description: d.description || '', hours: d.hours === '' ? '' : num(d.hours), rate: d.rate === '' ? '' : num(d.rate),
+      amount: num(d.amount), status: d.status === 'paid' ? 'paid' : 'pending',
+      paidDate: d.status === 'paid' ? (d.paidDate || d.date || '') : '', fileId, source: d.source,
+    };
+    // Keep the imported total when hours × rate doesn't match it (e.g. extra line items)
+    if (inv.hours !== '' && inv.rate !== '' && inv.amount && Math.abs(inv.hours * inv.rate - inv.amount) > 0.01) inv.flat = true;
+    if (!inv.amount) inv.amount = invAmount(inv);
+    S.invoices.push(inv);
+  }
+  importBatch.drafts = importBatch.drafts.filter((d) => !chosen.includes(d));
+  // Jump to the year most of the imported invoices are in
+  const ys = chosen.map((d) => yearOf(d.date)).filter(Boolean);
+  if (ys.length) {
+    const counts = {}; ys.forEach((y) => (counts[y] = (counts[y] || 0) + 1));
+    S.settings.year = Number(Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0]);
+  }
+  save();
+  toast(`Imported ${chosen.length} invoice${chosen.length > 1 ? 's' : ''}`);
+  renderImport();
+  showTab('invoices');
+}
+
+// ============ backup ============
+async function exportBackup() {
+  const files = await DB.allFiles();
+  const enc = await Promise.all(files.map(async (f) => ({ id: f.id, name: f.name, type: f.type, data: await blobToB64(f.blob) })));
+  const blob = new Blob([JSON.stringify({ app: 'finances', version: 1, exported: new Date().toISOString(), state: S, files: enc })], { type: 'application/json' });
+  download(blob, `finances-backup-${today()}.json`);
+  S.settings.lastBackup = today();
+  save();
+  renderBackupNote();
+}
+async function restoreBackup(file) {
+  try {
+    const j = JSON.parse(await file.text());
+    if (j.app !== 'finances' || !j.state) throw new Error('This is not a backup from this tracker.');
+    if (!confirm(`Replace everything here with the backup from ${prettyDate(j.exported.slice(0, 10))}? (${j.state.invoices.length} invoices, ${j.state.expenses.length} write-offs)`)) return;
+    await DB.clearAll();
+    for (const f of j.files || []) await DB.putFile(f.id, { id: f.id, name: f.name, type: f.type, blob: b64ToBlob(f.data, f.type) });
+    S = { ...structuredClone(DEFAULT_STATE), ...j.state, settings: { ...DEFAULT_STATE.settings, ...j.state.settings } };
+    await DB.set('state', S);
+    toast('Backup restored');
+    render();
+  } catch (e) { toast('Restore failed: ' + e.message, true); }
+}
+function exportCSV(kind) {
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  let rows;
+  if (kind === 'invoices') {
+    rows = [['Date', 'Invoice #', 'Client', 'Description', 'Hours', 'Rate', 'Amount', 'Status', 'Date paid'],
+      ...invoicesInYear().sort((a, b) => (a.date || '').localeCompare(b.date || '')).map((i) => [i.date, i.number, i.client, i.description, i.hours, i.rate, invAmount(i).toFixed(2), i.status, i.paidDate])];
+  } else {
+    rows = [['Date', 'Vendor', 'Category', 'Amount', 'Miles', 'Business %', 'Deductible', 'Notes', 'Receipts attached'],
+      ...expensesInYear().sort((a, b) => (a.date || '').localeCompare(b.date || '')).map((e) => [e.date, e.vendor, e.category, e.amount, e.miles, e.businessPct, expDeductible(e).toFixed(2), e.notes, (e.fileIds || []).length])];
+  }
+  download(new Blob([rows.map((r) => r.map(q).join(',')).join('\n')], { type: 'text/csv' }), `${kind}-${year()}.csv`);
+}
+async function exportReceipts() {
+  // Downloads each receipt file for the year, one after another.
+  const ids = expensesInYear().flatMap((e) => e.fileIds || []);
+  if (!ids.length) return toast('No receipt files for this year.', true);
+  for (const id of ids) { const f = await DB.getFile(id); if (f) download(f.blob, f.name); await new Promise((r) => setTimeout(r, 250)); }
+}
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const blobToB64 = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(b); });
+function b64ToBlob(b64, type) { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type }); }
+function renderBackupNote() {
+  const lb = S.settings.lastBackup;
+  $('#backup-note').innerHTML = lb ? `Last backup: ${prettyDate(lb)}.` : `<span class="warn-text">No backup yet.</span>`;
+}
+
+// ============ drag & drop ============
+function makeDropZone(zone, input, onFiles) {
+  zone.addEventListener('click', (e) => { if (e.target === zone || zone.contains(e.target) && !e.target.closest('button,a,input')) input.click(); });
+  zone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+  input.addEventListener('change', () => { onFiles(input.files); input.value = ''; });
+  ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove('over'); }));
+  zone.addEventListener('drop', (e) => onFiles(e.dataTransfer.files));
+}
+
+// ============ wire up ============
+async function init() {
+  try {
+    const saved = await DB.get('state');
+    if (saved) S = { ...structuredClone(DEFAULT_STATE), ...saved, settings: { ...DEFAULT_STATE.settings, ...saved.settings } };
+  } catch (e) { toast('Storage unavailable: ' + e.message, true); }
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+
+  $('#expForm').category.innerHTML = CATEGORIES.map((c) => `<option>${c}</option>`).join('');
+
+  $$('.tab').forEach((t) => t.addEventListener('click', () => showTab(t.dataset.tab)));
+  $('#yearSelect').addEventListener('change', (e) => { S.settings.year = Number(e.target.value); save(); render(); });
+
+  // Invoices
+  const invForm = $('#invForm');
+  invForm.addEventListener('submit', submitInvoice);
+  invForm.addEventListener('input', (e) => { if (['hours', 'rate'].includes(e.target.name)) invFormCalc(); });
+  invForm.status.addEventListener('change', () => { $('#inv-paiddate-wrap').hidden = invForm.status.value !== 'paid'; if (!invForm.paidDate.value) invForm.paidDate.value = today(); });
+  invForm.client.addEventListener('change', () => {
+    const last = [...S.invoices].reverse().find((i) => i.client === invForm.client.value && i.rate);
+    if (last && !invForm.id.value) { invForm.rate.value = last.rate; invFormCalc(); }
+  });
+  $('#invCancel').addEventListener('click', resetInvForm);
+  $('#invNextNum').addEventListener('click', () => { invForm.number.value = nextInvoiceNumber() || '1001'; });
+  $$('[data-invfilter]').forEach((b) => b.addEventListener('click', () => {
+    invFilter = b.dataset.invfilter;
+    $$('[data-invfilter]').forEach((x) => x.classList.toggle('on', x === b));
+    renderInvoices();
+  }));
+  $('#invSearch').addEventListener('input', (e) => { invSearch = e.target.value.toLowerCase().trim(); renderInvoices(); });
+
+  // Taxes
+  $('#taxSettings').addEventListener('input', onTaxSettingChange);
+  $('#taxSettings').addEventListener('change', onTaxSettingChange);
+
+  // Write-offs
+  const expForm = $('#expForm');
+  expForm.addEventListener('submit', submitExpense);
+  expForm.addEventListener('input', expFormSync);
+  $('#expCancel').addEventListener('click', resetExpForm);
+  $('#expAttach').addEventListener('change', (e) => {
+    pendingExpFiles.push(...e.target.files);
+    $('#exp-attached').innerHTML = pendingExpFiles.map((f) => esc(f.name)).join(', ') + ' (saved when you add the write-off)';
+    e.target.value = '';
+  });
+  makeDropZone($('#receiptDrop'), $('#receiptInput'), addReceipts);
+
+  // Import
+  makeDropZone($('#importDrop'), $('#importInput'), handleImportFiles);
+  $('#impCommit').addEventListener('click', commitImport);
+  $('#impClear').addEventListener('click', () => { importBatch = { drafts: [], tables: [] }; renderImport(); });
+  $('#impAll').addEventListener('change', (e) => { importBatch.drafts.forEach((d) => (d._include = e.target.checked)); renderImport(); });
+  $('#panel-import').addEventListener('change', (e) => {
+    const el = e.target;
+    if (el.dataset.inc) { const d = importBatch.drafts.find((x) => x._id === el.dataset.inc); d._include = el.checked; renderImport(); }
+    else if (el.dataset.f) {
+      const d = importBatch.drafts.find((x) => x._id === el.dataset.id);
+      d[el.dataset.f] = el.value;
+      if ((el.dataset.f === 'hours' || el.dataset.f === 'rate') && d.hours !== '' && d.rate !== '') d.amount = round2(num(d.hours) * num(d.rate));
+      renderImport();
+    } else if (el.dataset.map) {
+      const t = importBatch.tables.find((x) => x._id === el.dataset.map);
+      t.mapping[Number(el.dataset.col)] = el.value;
+    }
+  });
+  $('#panel-import').addEventListener('click', (e) => {
+    const use = e.target.closest('[data-usetable]');
+    const drop = e.target.closest('[data-droptable]');
+    if (use) {
+      const t = importBatch.tables.find((x) => x._id === use.dataset.usetable);
+      const rows = Importers.tableToInvoices(t, `${t.file} › ${t.sheet}`);
+      if (!rows.length) return toast('No rows with an amount — check the “Amount” or “Hours”/“Rate” columns.', true);
+      const def = $('#impDefaultStatus').value;
+      rows.forEach((r) => importBatch.drafts.push({ ...r, status: r.status || def, _id: uid(), _include: true, _file: null }));
+      importBatch.tables = importBatch.tables.filter((x) => x !== t);
+      renderImport();
+      $('#imp-review').scrollIntoView({ behavior: 'smooth' });
+    }
+    if (drop) { importBatch.tables = importBatch.tables.filter((x) => x._id !== drop.dataset.droptable); renderImport(); }
+  });
+
+  // Backup
+  $('#btnBackup').addEventListener('click', exportBackup);
+  $('#restoreInput').addEventListener('change', (e) => { if (e.target.files[0]) restoreBackup(e.target.files[0]); e.target.value = ''; });
+  $('#btnCsvInv').addEventListener('click', () => exportCSV('invoices'));
+  $('#btnCsvExp').addEventListener('click', () => exportCSV('expenses'));
+  $('#btnReceipts').addEventListener('click', exportReceipts);
+  $('#btnWipe').addEventListener('click', async () => {
+    if (!confirm('Delete ALL invoices, write-offs and receipt files from this browser? This cannot be undone.')) return;
+    if (prompt('Type DELETE to confirm') !== 'DELETE') return;
+    await DB.clearAll();
+    S = structuredClone(DEFAULT_STATE);
+    render(); renderBackupNote();
+    toast('Everything deleted');
+  });
+
+  // Global delegated actions
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-markpaid],[data-editinv],[data-delinv],[data-viewfile],[data-editexp],[data-delexp],[data-goto]');
+    if (!b) return;
+    if (b.dataset.markpaid) markPaid(b.dataset.markpaid);
+    else if (b.dataset.editinv) editInvoice(b.dataset.editinv);
+    else if (b.dataset.delinv) deleteInvoice(b.dataset.delinv);
+    else if (b.dataset.viewfile) viewFile(b.dataset.viewfile);
+    else if (b.dataset.editexp) editExpense(b.dataset.editexp);
+    else if (b.dataset.delexp) deleteExpense(b.dataset.delexp);
+    else if (b.dataset.goto) showTab(b.dataset.goto);
+  });
+
+  // Don't let a stray drop outside a drop zone navigate away from the app
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  resetInvForm();
+  resetExpForm();
+  renderBackupNote();
+  const start = location.hash.slice(1);
+  showTab(['overview', 'invoices', 'taxes', 'import', 'backup'].includes(start) ? start : 'overview');
+}
+
+init();
