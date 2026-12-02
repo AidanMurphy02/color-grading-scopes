@@ -254,6 +254,48 @@ dialog .row.end { margin-top: 14px; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.bad { background: var(--bad); color: #fff; }
 
+/* ---------- invoice rows editor ---------- */
+.lines-scroll { margin: 16px -4px 0; }
+table.lines { border-collapse: collapse; font-size: 13.5px; min-width: 1080px; width: 100%; }
+table.lines th { text-align: left; font-size: 11.5px; font-weight: 650; color: var(--text-2); padding: 4px 3px; white-space: nowrap; }
+table.lines td { padding: 2px 3px; }
+table.lines input { padding: 6px 6px; font-size: 13.5px; }
+table.lines input[type=date] { width: 132px; }
+table.lines .w-job { min-width: 170px; }
+table.lines .w-time { width: 74px; }
+table.lines .w-n { width: 72px; text-align: right; }
+table.lines .w-total { font-weight: 650; }
+table.lines tfoot td { font-weight: 650; padding: 8px 6px; border-top: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+table.lines tr.note-row td { padding: 0 6px 6px; }
+.lines-actions { margin-top: 10px; gap: 12px; }
+.rules { margin-top: 10px; padding: 12px; border-radius: 8px; background: var(--surface-2); }
+.rules .fields { grid-template-columns: repeat(5, 1fr) !important; }
+#invForm > .fields.two { margin-top: 14px; }
+
+/* read-only rows under an invoice */
+tr.detail > td { background: var(--surface-2); padding: 10px 12px !important; }
+tr.open td { border-bottom-color: transparent; }
+table.lineview { border-collapse: collapse; width: 100%; font-size: 13px; margin-bottom: 6px; background: var(--surface); }
+table.lineview th, table.lineview td { padding: 5px 8px; border: 1px solid var(--border); text-align: left; }
+table.lineview th { font-size: 11.5px; color: var(--text-2); font-weight: 650; background: var(--surface-2); }
+table.lineview .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.lineview tfoot td { font-weight: 700; }
+
+/* print view: shows just the invoice */
+.print-area { max-width: 1100px; margin: 0 auto; padding: 24px; background: #fff; color: #111; }
+body.printing > *:not(.print-area):not(#toast) { display: none !important; }
+.print-head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; font-size: 14px; }
+.print-area table.lineview { background: #fff; color: #111; }
+.print-area table.lineview th { background: #c9c9c9; color: #111; border-color: #999; }
+.print-area table.lineview td { border-color: #bbb; }
+.print-actions { margin-top: 20px; display: flex; gap: 8px; align-items: center; }
+@media print {
+  @page { size: landscape; margin: 12mm; }
+  .print-actions { display: none !important; }
+  .print-area { padding: 0; max-width: none; }
+  body { background: #fff; }
+}
+
 /* ---------- small screens ---------- */
 @media (max-width: 900px) {
   .tiles { grid-template-columns: repeat(2, 1fr); }
@@ -279,4 +321,6 @@ dialog .row.end { margin-top: 14px; }
   table.data:not(.review) td.num { text-align: left; }
   table.data:not(.review) .actions { text-align: left; }
   #invSearch { max-width: none; flex: 1; }
+  .rules .fields { grid-template-columns: 1fr 1fr !important; }
+  tr.detail, tr.detail > td { display: block; overflow-x: auto; }
 }
