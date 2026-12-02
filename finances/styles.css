@@ -213,7 +213,14 @@ table.breakdown tr.total td { font-weight: 750; font-size: 16px; border-bottom: 
   border: 2px dashed var(--border); border-radius: var(--radius); padding: 26px 16px; text-align: center;
   cursor: pointer; transition: border-color .15s, background .15s; display: grid; gap: 4px;
 }
+label.drop { flex-direction: column; font-size: 15px; font-weight: 400; color: var(--text); align-items: center; }
+.drop .choose { margin-top: 8px; }
 .drop.big { padding: 44px 16px; margin: 14px 0; }
+.drop-overlay {
+  position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 14%, transparent); border: 4px dashed var(--accent);
+}
+.drop-overlay div { background: var(--surface); color: var(--text); padding: 18px 26px; border-radius: 14px; font-size: 18px; font-weight: 650; box-shadow: 0 8px 30px rgba(0,0,0,.18); }
 .drop:hover, .drop:focus-visible, .drop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); outline: none; }
 .drop-icon { font-size: 24px; color: var(--accent); }
 .needs-banner { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: 14px; }

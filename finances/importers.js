@@ -265,34 +265,187 @@ const Importers = (() => {
     return r;
   }
 
-  async function pdfText(file) {
+// ---------- PDFs ----------
+  // Reads every page into rows of positioned text pieces: [{rows:[{y, items:[{x, w, s}]}]}]
+  async function pdfPages(file, maxPages = 200) {
     if (!window.pdfjsLib) throw new Error('PDF reader did not load');
     const doc = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-    const out = [];
-    for (let p = 1; p <= Math.min(doc.numPages, 10); p++) {
-      const page = await doc.getPage(p);
-      const tc = await page.getTextContent();
-      // Group text items into lines by their y position, then sort each line left→right
+    const pages = [];
+    for (let p = 1; p <= Math.min(doc.numPages, maxPages); p++) {
+      const tc = await (await doc.getPage(p)).getTextContent();
       const rows = [];
       for (const it of tc.items) {
         if (!it.str || !it.str.trim()) continue;
         const y = it.transform[5], x = it.transform[4];
         let row = rows.find((r) => Math.abs(r.y - y) < 3);
         if (!row) { row = { y, items: [] }; rows.push(row); }
-        row.items.push({ x, s: it.str, w: it.width || 0 });
+        row.items.push({ x, s: it.str, w: it.width || it.str.length * 5 });
       }
       rows.sort((a, b) => b.y - a.y);
       for (const r of rows) {
         r.items.sort((a, b) => a.x - b.x);
-        let line = '', lastEnd = null;
+        // join pieces that touch (e.g. "Total" + "Hours", "12:30" + " PM")
+        const merged = [];
         for (const it of r.items) {
-          if (lastEnd != null) line += it.x - lastEnd > 12 ? '   ' : (it.x - lastEnd > 1 ? ' ' : '');
-          line += it.s; lastEnd = it.x + it.w;
+          const last = merged[merged.length - 1];
+          if (last && it.x - (last.x + last.w) < 6) {
+            last.s += (it.x - (last.x + last.w) > 1 ? ' ' : '') + it.s;
+            last.w = it.x + it.w - last.x;
+          } else merged.push({ ...it });
         }
-        out.push(line);
+        r.items = merged;
+        r.text = merged.map((i) => i.s).join('   ');
+      }
+      pages.push({ number: p, rows });
+    }
+    return pages;
+  }
+
+  const pagesToText = (pages) => pages.map((pg) => pg.rows.map((r) => r.text).join('\n')).join('\n');
+
+  async function pdfText(file, maxPages = 10) {
+    return pagesToText(await pdfPages(file, maxPages));
+  }
+
+  // Invoices made from a spreadsheet table (Numbers → PDF): one invoice per page with a header row
+  // like "Date | Job Title | In | Out | Total Hours | OT | DT | Rate | Subtotal | Expenses | Total"
+  // and a totals row at the bottom.
+  const COLS = [
+    ['date', /^date$/i],
+    ['job', /job|title|descri|discri|service|task|role/i],
+    ['hours', /^(total\s*)?h(ou)?rs?$/i],
+    ['ot', /^ot$|overtime/i],
+    ['dt', /^dt$|double/i],
+    ['rate', /^rate$/i],
+    ['subtotal', /sub\s*-?total/i],
+    ['total', /^(grand\s*)?total$|amount\s*due|^amount$/i],
+  ];
+  const EXTRA_COL = /per\s*-?\s*di[ae]m|expense|flight|uber|lyft|hotel|cost|mileage|travel/i;
+  const isDateText = (s) => /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b/.test(s);
+  const numOf = (s) => { const m = String(s).replace(/[$,\s]/g, '').match(/^-?\d+(\.\d+)?$/); return m ? parseFloat(m[0]) : null; };
+
+  function parseTablePage(page, knownNames) {
+    const rows = page.rows;
+    const hi = rows.findIndex((r) => {
+      const names = r.items.map((i) => i.s.trim());
+      const hits = names.filter((n) => COLS.some(([, re]) => re.test(n)) || EXTRA_COL.test(n)).length;
+      return hits >= 3 && names.some((n) => /rate|total|hours/i.test(n));
+    });
+    if (hi < 0) return null;
+    const header = rows[hi].items;
+    // column boundaries: each header starts a column; numbers are right-aligned so use their centre
+    const cols = header.map((h, i) => {
+      const name = h.s.trim();
+      const key = (COLS.find(([, re]) => re.test(name)) || [])[0] || (EXTRA_COL.test(name) ? 'extra' : 'other');
+      return { key, name, start: h.x - 4, end: i + 1 < header.length ? header[i + 1].x - 4 : Infinity };
+    });
+    // a "Total" header that comes before Hours is "Total Hours" split oddly; keep the last "total" as the invoice total
+    const totalCols = cols.filter((c) => c.key === 'total');
+    totalCols.slice(0, -1).forEach((c) => (c.key = 'other'));
+    const firstStart = Math.min(...cols.map((c) => c.start));
+    const colAt = (it) => {
+      const cx = it.x + it.w / 2;
+      if (cx < firstStart) return { key: 'date', name: '' }; // unlabeled first column (dates)
+      return cols.find((c) => cx >= c.start && cx < c.end) || cols[cols.length - 1];
+    };
+    const cellsOf = (r) => {
+      const c = {};
+      for (const it of r.items) { const col = colAt(it); (c[col.key] ||= []).push({ ...it, col: col.name }); }
+      return c;
+    };
+
+    // Body rows: drop a trailing page number ("1", "2" alone near the bottom)
+    let body = rows.slice(hi + 1);
+    while (body.length && body[body.length - 1].items.length === 1 && /^\d{1,2}$/.test(body[body.length - 1].items[0].s.trim())) body = body.slice(0, -1);
+
+    const days = [];
+    let totalsRow = null;
+    for (const r of body) {
+      const c = cellsOf(r);
+      const dateText = (c.date || []).map((i) => i.s).join(' ');
+      if (isDateText(dateText) || isDateText(r.items[0].s)) {
+        days.push({ date: parseDate(dateText || r.items[0].s), c, job: (c.job || []).map((i) => i.s).join(' ') });
+      } else if (r.items.some((i) => numOf(i.s) != null)) {
+        totalsRow = c; // last numeric row without a date
+      } else if (days.length && c.job) {
+        days[days.length - 1].job += ' ' + c.job.map((i) => i.s).join(' '); // wrapped job title
       }
     }
-    return out.join('\n');
+    if (!days.length) return null;
+
+    const n = (c, key) => { const v = (c[key] || []).map((i) => numOf(i.s)).filter((x) => x != null); return v.length ? v[v.length - 1] : null; };
+    const lastNum = (c) => { const all = Object.values(c).flat().sort((a, b) => a.x - b.x).map((i) => numOf(i.s)).filter((x) => x != null); return all.length ? all[all.length - 1] : null; };
+
+    let amount = totalsRow ? (n(totalsRow, 'total') ?? n(totalsRow, 'subtotal') ?? lastNum(totalsRow)) : null;
+    if (amount == null) {
+      const s = days.reduce((a, d) => a + (n(d.c, 'total') ?? n(d.c, 'subtotal') ?? 0), 0);
+      amount = s || null;
+    }
+    let hours = totalsRow ? n(totalsRow, 'hours') : null;
+    if (!hours) hours = round2(days.reduce((a, d) => a + (n(d.c, 'hours') || 0), 0)) || '';
+    const rates = days.map((d) => n(d.c, 'rate')).filter((x) => x);
+    const rateCounts = {}; rates.forEach((r) => (rateCounts[r] = (rateCounts[r] || 0) + 1));
+    const rate = rates.length ? Number(Object.entries(rateCounts).sort((a, b) => b[1] - a[1])[0][0]) : '';
+    const labor = totalsRow ? n(totalsRow, 'subtotal') : null;
+    const ot = totalsRow ? n(totalsRow, 'ot') : null;
+
+    // Event / location / invoice number from the lines above the table
+    const meta = rows.slice(0, hi).map((r) => r.text).join('   |   ');
+    let number = '';
+    const nm = meta.match(/invoice\s*(?:#|no\.?|number)\s*:?\s*([A-Z0-9][A-Z0-9-]*)/i);
+    if (nm) number = nm[1];
+    const segs = meta
+      .replace(/invoice\s*(?:#|no\.?|number)\s*:?\s*([A-Z0-9][A-Z0-9-]*)?/ig, '|')
+      .replace(/\btable\s*\d+\b/ig, '|')
+      .split(/\s{3,}|\|/).map((s) => s.trim()).filter(Boolean)
+      .filter((s) => !/^name\s*:/i.test(s) && !knownNames.has(s.toLowerCase()))
+      .filter((s) => !/^(event|location)\s*:?$/i.test(s))
+      .map((s) => s.replace(/^(event|location)\s*:\s*/i, ''));
+    const event = segs[0] || '';
+    const location = segs.slice(1).join(', ');
+
+    const seen = new Set();
+    const jobs = days.map((d) => d.job.replace(/\s+/g, ' ').replace(/\s*\/\s*$/, '').trim())
+      .filter((j) => j && !/^travel( day)?$/i.test(j) && !seen.has(j.toLowerCase()) && seen.add(j.toLowerCase()));
+    const extras = labor != null && amount != null && amount - labor > 0.01 ? round2(amount - labor) : 0;
+    const dates = days.map((d) => d.date).filter(Boolean).sort();
+    return {
+      number, client: event, date: dates[dates.length - 1] || '', description: '',
+      hours, rate, amount: amount != null ? round2(amount) : '', status: '',
+      _dates: dates.join(','), _pages: [page.number], _jobs: jobs, _location: location, _extras: extras, _ot: ot,
+    };
+  }
+
+  function describe(d) {
+    const dates = d._dates ? d._dates.split(',') : [];
+    const parts = [];
+    if (d._jobs.length) parts.push(d._jobs.join(', '));
+    if (d._location) parts.push(d._location);
+    if (dates.length > 1) parts.push(`${dates[0]} → ${dates[dates.length - 1]}`);
+    if (d._extras) parts.push(`incl. $${d._extras.toFixed(2)} per diem/expenses`);
+    if (d._ot) parts.push(`${d._ot} OT hrs`);
+    return parts.join(' · ');
+  }
+
+  function parseTablePdf(pages, text) {
+    const knownNames = new Set([...text.matchAll(/name\s*:\s*([^|\n]+?)(?:\s{3,}|\||\n|$)/ig)].map((m) => m[1].trim().toLowerCase()).filter(Boolean));
+    const out = [];
+    for (const pg of pages) {
+      const inv = parseTablePage(pg, knownNames);
+      if (!inv) continue;
+      const prev = out[out.length - 1];
+      // A wide table split across two pages: same dates, one half has hours, the other the money
+      if (prev && prev._dates === inv._dates) {
+        for (const k of ['number', 'client', 'rate', 'hours', '_location', '_ot']) if (!prev[k] && inv[k]) prev[k] = inv[k];
+        for (const j of inv._jobs) if (!prev._jobs.some((x) => x.toLowerCase() === j.toLowerCase())) prev._jobs.push(j);
+        if ((inv.amount || 0) > (prev.amount || 0)) { prev.amount = inv.amount; prev._extras = inv._extras; }
+        prev._pages.push(pg.number);
+        continue;
+      }
+      out.push(inv);
+    }
+    // ignore blank template pages (no money and no hours)
+    return out.filter((d) => d.amount || d.hours).map((d) => ({ ...d, description: describe(d) }));
   }
 
   // ---------- public entry points ----------
@@ -310,9 +463,19 @@ const Importers = (() => {
     const result = { file, tables: [], drafts: [], error: '' };
     try {
       if (kind === 'pdf') {
-        const text = await pdfText(file);
+        const pages = await pdfPages(file);
+        const text = pagesToText(pages);
         if (!text.trim()) throw new Error('No text found — this PDF may be a scanned image. Add it by hand.');
-        result.drafts.push({ ...parseInvoiceText(text), source: file.name, attachFile: true });
+        const table = parseTablePdf(pages, text);
+        if (table.length) {
+          const multi = pages.length > 1;
+          for (const d of table) {
+            const pg = d._pages.length > 1 ? `pages ${d._pages.join('–')}` : `page ${d._pages[0]}`;
+            result.drafts.push({ ...d, source: multi ? `${file.name} › ${pg}` : file.name, attachFile: true });
+          }
+        } else {
+          result.drafts.push({ ...parseInvoiceText(pagesToText(pages.slice(0, 10))), source: file.name, attachFile: true });
+        }
       } else if (kind === 'sheet') {
         if (!window.XLSX) throw new Error('Spreadsheet reader did not load');
         const wb = XLSX.read(await file.arrayBuffer(), { cellDates: true });

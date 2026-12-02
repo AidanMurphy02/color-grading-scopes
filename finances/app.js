@@ -93,7 +93,7 @@ function toast(msg, bad) {
   t.textContent = msg;
   t.className = 'toast show' + (bad ? ' bad' : '');
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => (t.className = 'toast'), 3200);
+  toast.t = setTimeout(() => (t.className = 'toast'), Math.max(3200, msg.length * 60));
 }
 
 // ============ derived numbers ============
@@ -756,14 +756,43 @@ function renderBackupNote() {
 }
 
 // ============ drag & drop ============
+// The boxes are <label>s, so clicking them opens the file picker natively (works on iPhone/Safari too).
 function makeDropZone(zone, input, onFiles) {
-  zone.addEventListener('click', (e) => { if (e.target === zone || zone.contains(e.target) && !e.target.closest('button,a,input')) input.click(); });
   zone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
   input.addEventListener('change', () => { onFiles(input.files); input.value = ''; });
-  ['dragenter', 'dragover'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.add('over'); }));
-  ['dragleave', 'drop'].forEach((ev) => zone.addEventListener(ev, (e) => { e.preventDefault(); zone.classList.remove('over'); }));
-  zone.addEventListener('drop', (e) => onFiles(e.dataTransfer.files));
 }
+
+// Files can be dropped anywhere on the page: Taxes tab → receipts, any other tab → invoice import.
+function setupPageDrop() {
+  const overlay = $('#dropOverlay');
+  let depth = 0;
+  const target = () => (currentTab() === 'taxes'
+    ? { text: 'Drop to add receipts as write-offs', run: addReceipts }
+    : { text: 'Drop to import invoices', run: (f) => { if (currentTab() !== 'import') showTab('import'); handleImportFiles(f); } });
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    $('#dropOverlayText').textContent = target().text;
+    overlay.hidden = false;
+  });
+  window.addEventListener('dragover', (e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'; });
+  window.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) overlay.hidden = true; });
+  window.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    depth = 0; overlay.hidden = true;
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    // A .numbers document saved as a package arrives as a folder, which browsers can't read
+    const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+    const folders = entries.filter((en) => en.isDirectory).map((en) => en.name);
+    const files = [...dt.files].filter((f) => !folders.includes(f.name));
+    if (folders.length) toast(`Couldn't read ${folders.join(', ')} — it's a folder. In Numbers use File → Export To → PDF or CSV, then drop that file.`, true);
+    if (files.length) target().run(files);
+  });
+}
+const currentTab = () => ($('.tab.active') || {}).dataset?.tab || 'overview';
 
 // ============ wire up ============
 async function init() {
@@ -815,6 +844,8 @@ async function init() {
   // Import
   makeDropZone($('#importDrop'), $('#importInput'), handleImportFiles);
   $('#impCommit').addEventListener('click', commitImport);
+  $('#impAllPaid').addEventListener('click', () => { importBatch.drafts.forEach((d) => (d.status = 'paid')); renderImport(); });
+  $('#impAllPending').addEventListener('click', () => { importBatch.drafts.forEach((d) => (d.status = 'pending')); renderImport(); });
   $('#impClear').addEventListener('click', () => { importBatch = { drafts: [], tables: [] }; renderImport(); });
   $('#impAll').addEventListener('change', (e) => { importBatch.drafts.forEach((d) => (d._include = e.target.checked)); renderImport(); });
   $('#panel-import').addEventListener('change', (e) => {
@@ -874,9 +905,7 @@ async function init() {
     else if (b.dataset.goto) showTab(b.dataset.goto);
   });
 
-  // Don't let a stray drop outside a drop zone navigate away from the app
-  window.addEventListener('dragover', (e) => e.preventDefault());
-  window.addEventListener('drop', (e) => e.preventDefault());
+  setupPageDrop();
 
   resetInvForm();
   resetExpForm();
