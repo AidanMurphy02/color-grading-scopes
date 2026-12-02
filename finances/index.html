@@ -44,22 +44,48 @@
   <!-- ================= INVOICES ================= -->
   <section class="panel" id="panel-invoices" hidden>
     <form class="card form" id="invForm" autocomplete="off">
-      <h2>New invoice</h2>
+      <h2 id="invFormTitle">New invoice</h2>
       <input type="hidden" name="id">
       <div class="fields">
-        <label class="span2">Client <input name="client" list="clientList" placeholder="Who's paying?" required></label>
+        <label class="span2">Client / event <input name="client" list="clientList" placeholder="e.g. NBC 2026 — fill in later if you like"></label>
+        <label class="span2">Location <input name="location" placeholder="e.g. Montreal"></label>
         <label>Invoice #
-          <span class="inline"><input name="number" placeholder="e.g. 1042"><button type="button" class="btn tiny ghost" id="invNextNum" title="Use the next number">Next</button></span>
+          <span class="inline"><input name="number" placeholder="e.g. 2640729"><button type="button" class="btn tiny ghost" id="invNextNum" title="Use the next number">Next</button></span>
         </label>
-        <label>Date <input name="date" type="date" required></label>
-        <label class="span4">What was it for? <input name="description" placeholder="e.g. Color grade — 30s spot, 2 revisions"></label>
-        <label>Hours <input name="hours" type="number" step="0.25" min="0" inputmode="decimal" placeholder="0"></label>
-        <label>Rate ($/hr) <input name="rate" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00"></label>
-        <label>Amount ($) <input name="amount" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00"></label>
+        <label>Invoice date <input name="date" type="date"></label>
         <label>Status
           <select name="status"><option value="pending">Pending</option><option value="paid">Paid</option></select>
         </label>
         <label id="inv-paiddate-wrap" hidden>Date paid <input name="paidDate" type="date"></label>
+      </div>
+
+      <div class="scroll lines-scroll">
+        <table class="lines">
+          <thead><tr><th>Date</th><th>Job title / description</th><th>In</th><th>Out</th><th>Hours</th><th>OT</th><th>DT</th><th>Rate</th><th>Subtotal</th><th>Per diem</th><th>Expenses</th><th>Total</th><th></th></tr></thead>
+          <tbody id="lineRows"></tbody>
+          <tfoot id="lineTotals"></tfoot>
+        </table>
+      </div>
+      <div class="row wrap lines-actions">
+        <button type="button" class="btn" id="addLine">+ Add day</button>
+        <span class="hint" id="rulesSummary"></span>
+        <button type="button" class="linkbtn small" id="rulesToggle">Pay rules &amp; your name</button>
+      </div>
+      <div class="rules" id="rulesPanel" hidden>
+        <p class="hint">Typing In/Out fills in hours, OT and DT, then Subtotal = rate × regular hours + OT × rate × OT multiplier + DT × rate × DT multiplier. Every number can still be typed over.</p>
+        <div class="fields">
+          <label>Day minimum (hrs) <input id="rule-dayMin" type="number" step="0.5" min="0"></label>
+          <label>OT after (hrs) <input id="rule-otAfter" type="number" step="0.5" min="0"></label>
+          <label>DT after (hrs) <input id="rule-dtAfter" type="number" step="0.5" min="0"></label>
+          <label>OT × <input id="rule-otMult" type="number" step="0.1" min="1"></label>
+          <label>DT × <input id="rule-dtMult" type="number" step="0.1" min="1"></label>
+          <label class="span2">Your name (printed on invoices) <input id="rule-yourName"></label>
+        </div>
+      </div>
+
+      <div class="fields two">
+        <label>Notes <input name="description" placeholder="optional — e.g. job summary"></label>
+        <label>Total billed ($) <input name="amountOverride" type="number" step="0.01" inputmode="decimal"><span class="hint">Leave blank to use the total of the rows</span></label>
       </div>
       <div class="calc" id="inv-calc"></div>
       <div class="row">
@@ -252,6 +278,7 @@
         <p>Spreadsheets for the year selected at the top.</p>
         <div class="row wrap">
           <button class="btn" id="btnCsvInv">Invoices (.csv)</button>
+          <button class="btn" id="btnCsvLines">Invoice days, every row (.csv)</button>
           <button class="btn" id="btnCsvExp">Write-offs (.csv)</button>
           <button class="btn" id="btnReceipts">Download receipt files</button>
         </div>
@@ -277,6 +304,8 @@
     <div id="fileDialogBody"></div>
   </form>
 </dialog>
+
+<div id="printArea" class="print-area" hidden></div>
 
 <div id="dropOverlay" class="drop-overlay" hidden><div id="dropOverlayText">Drop files</div></div>
 

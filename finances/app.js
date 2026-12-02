@@ -58,6 +58,8 @@ const DEFAULT_STATE = {
     includePending: true,
     mileageRate: 0.725,
     defaultRate: '',
+    yourName: '',
+    payRules: { dayMin: 10, otAfter: 10, dtAfter: 16, otMult: 1.5, dtMult: 2 },
   },
 };
 
@@ -97,8 +99,6 @@ function toast(msg, bad) {
 }
 
 // ============ derived numbers ============
-const invAmount = (i) => (i.hours !== '' && i.hours != null && i.rate !== '' && i.rate != null && !i.flat)
-  ? round2(num(i.hours) * num(i.rate)) : num(i.amount);
 
 const year = () => Number(S.settings.year);
 // Invoices for the selected year: by the invoice date (or paid date when there's no invoice date).
@@ -233,56 +233,232 @@ const shortMoney = (v) => (v >= 1000 ? `$${(v / 1000).toFixed(v % 1000 ? 1 : 0)}
 // ============ invoices ============
 let invFilter = 'all';
 let invSearch = '';
+const expanded = new Set();
 
+const LINE_COLS = [
+  ['date', 'Date'], ['job', 'Job title / description'], ['in', 'In'], ['out', 'Out'], ['hours', 'Hours'],
+  ['ot', 'OT'], ['dt', 'DT'], ['rate', 'Rate'], ['subtotal', 'Subtotal'], ['perDiem', 'Per diem'],
+  ['expenses', 'Expenses'], ['total', 'Total'],
+];
+const NUM_KEYS = new Set(['hours', 'ot', 'dt', 'rate', 'subtotal', 'perDiem', 'expenses', 'total']);
+const MONEY_KEYS = new Set(['rate', 'subtotal', 'perDiem', 'expenses', 'total']);
+const blankish = (v) => v === '' || v == null;
+const fmtCell = (k, v) => (blankish(v) ? '' : k === 'date' ? shortDate(v) : MONEY_KEYS.has(k) ? money(v) : NUM_KEYS.has(k) ? String(+v) : String(v));
+const shortDate = (d) => { const [y, m, dd] = d.split('-').map(Number); return `${m}/${dd}/${String(y).slice(2)}`; };
+const rules = () => ({ dayMin: 10, otAfter: 10, dtAfter: 16, otMult: 1.5, dtMult: 2, ...(S.settings.payRules || {}) });
+
+// --- time math ---
+function parseTime(s) {
+  const t = String(s || '').trim().toLowerCase().replace(/\s+/g, '').replace(/\./g, '');
+  const m = t.match(/^(\d{1,2})(?::?(\d{2}))?(a|p)?m?$/);
+  if (!m) return null;
+  let h = +m[1];
+  const min = +(m[2] || 0);
+  if (h > 24 || min > 59) return null;
+  if (m[3]) h = (h % 12) + (m[3] === 'p' ? 12 : 0);
+  return h * 60 + min;
+}
+function workedHours(a, b) {
+  const s = parseTime(a), e = parseTime(b);
+  if (s == null || e == null) return null;
+  let d = e - s;
+  if (d <= 0) d += 24 * 60; // past midnight
+  return Math.round((d / 60) * 4) / 4;
+}
+
+// Recalculate whatever depends on the field that changed:
+// in/out → hours → OT/DT → subtotal → total
+function recalcLine(l, key) {
+  const R = rules();
+  let k = key;
+  if (k === 'in' || k === 'out') {
+    const w = workedHours(l.in, l.out);
+    if (w == null) return;
+    l.hours = Math.max(w, R.dayMin);
+    k = 'hours';
+  }
+  if (k === 'hours') {
+    if (blankish(l.hours)) { l.ot = ''; l.dt = ''; }
+    else {
+      const h = +l.hours;
+      l.ot = round2(Math.max(0, Math.min(h, R.dtAfter) - R.otAfter)) || '';
+      l.dt = round2(Math.max(0, h - R.dtAfter)) || '';
+    }
+  }
+  if (['hours', 'ot', 'dt', 'rate'].includes(k) && !blankish(l.rate)) {
+    const h = blankish(l.hours) ? R.dayMin : +l.hours;
+    const ot = num(l.ot), dt = num(l.dt), r = +l.rate;
+    l.subtotal = round2(r * (h - ot - dt) + r * R.otMult * ot + r * R.dtMult * dt);
+  }
+  if (k !== 'total') {
+    const any = !blankish(l.subtotal) || !blankish(l.perDiem) || !blankish(l.expenses);
+    l.total = any ? round2(num(l.subtotal) + num(l.perDiem) + num(l.expenses)) : '';
+  }
+}
+
+const linesSum = (lines) => round2((lines || []).reduce((a, l) => a + Importers.lineTotal(l), 0));
+const hasOverride = (i) => !blankish(i.amountOverride);
+function invAmount(i) {
+  if (i.lines && i.lines.length) return hasOverride(i) ? num(i.amountOverride) : linesSum(i.lines);
+  return (!blankish(i.hours) && !blankish(i.rate) && !i.flat) ? round2(num(i.hours) * num(i.rate)) : num(i.amount);
+}
+const invHours = (i) => (i.lines && i.lines.length ? i.lines.reduce((a, l) => a + num(l.hours), 0) : num(i.hours));
+function mainRate(lines) {
+  const c = {};
+  lines.map((l) => l.rate).filter((r) => !blankish(r) && +r).forEach((r) => (c[r] = (c[r] || 0) + 1));
+  const top = Object.entries(c).sort((a, b) => b[1] - a[1])[0];
+  return top ? Number(top[0]) : '';
+}
+
+// --- list ---
 function renderInvoices() {
   const list = invoicesInYear()
     .filter((i) => invFilter === 'all' || (invFilter === 'paid' ? i.status === 'paid' : i.status !== 'paid'))
-    .filter((i) => !invSearch || `${i.client} ${i.number} ${i.description}`.toLowerCase().includes(invSearch))
+    .filter((i) => !invSearch || `${i.client} ${i.number} ${i.description} ${i.location || ''} ${(i.lines || []).map((l) => l.job).join(' ')}`.toLowerCase().includes(invSearch))
     .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   const all = invoicesInYear();
   const sum = (arr) => arr.reduce((a, i) => a + invAmount(i), 0);
-  const hours = all.reduce((a, i) => a + num(i.hours), 0);
+  const hours = all.reduce((a, i) => a + invHours(i), 0);
   $('#inv-summary').innerHTML = `
     <span>Invoiced in ${year()}: <strong>${money(sum(all))}</strong></span>
     <span>Paid: <strong>${money(sum(all.filter((i) => i.status === 'paid')))}</strong></span>
     <span>Pending: <strong class="warn-text">${money(sum(all.filter((i) => i.status !== 'paid')))}</strong></span>
     <span>Hours: <strong>${hours.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong></span>`;
 
-  $('#inv-rows').innerHTML = list.length ? list.map((i) => `
-    <tr>
+  $('#inv-rows').innerHTML = list.length ? list.map((i) => {
+    const n = (i.lines || []).length;
+    const days = (i.lines || []).filter((l) => l.date).length;
+    const open = expanded.has(i.id);
+    const sub = [i.location, i.description].filter(Boolean).join(' · ');
+    return `
+    <tr class="${open ? 'open' : ''}">
       <td data-l="Date">${prettyDate(i.date)}</td>
       <td data-l="Invoice">${esc(i.number || '—')}</td>
-      <td data-l="Client"><strong>${esc(i.client || '—')}</strong>${i.description ? `<div class="muted small">${esc(i.description)}</div>` : ''}</td>
-      <td data-l="Hours" class="num">${i.hours !== '' && i.hours != null ? num(i.hours) : '—'}</td>
-      <td data-l="Rate" class="num">${i.rate !== '' && i.rate != null ? money(i.rate) : '—'}</td>
+      <td data-l="Client"><strong>${esc(i.client || '—')}</strong>${sub ? `<div class="muted small">${esc(sub)}</div>` : ''}
+        ${n ? `<button class="linkbtn small" data-toggleinv="${i.id}">${open ? '▾ Hide' : '▸ Show'} ${days} day${days === 1 ? '' : 's'}</button>` : ''}</td>
+      <td data-l="Hours" class="num">${invHours(i) ? +invHours(i).toFixed(2) : '—'}</td>
+      <td data-l="Rate" class="num">${!blankish(i.rate) ? money(i.rate) : '—'}</td>
       <td data-l="Amount" class="num"><strong>${money(invAmount(i))}</strong></td>
       <td data-l="Status">${i.status === 'paid'
         ? `<span class="pill paid">✓ Paid</span><div class="muted small">${i.paidDate ? prettyDate(i.paidDate) : ''}</div>`
         : `<span class="pill pending">● Pending</span><div><button class="btn tiny" data-markpaid="${i.id}">Mark paid</button></div>`}</td>
       <td class="actions">
-        ${i.fileId ? `<button class="icon" title="View attached file" data-viewfile="${i.fileId}">📎</button>` : ''}
+        ${i.fileId ? `<button class="icon" title="View original file" data-viewfile="${i.fileId}">📎</button>` : ''}
+        <button class="icon" title="View / print invoice" data-printinv="${i.id}">🖨</button>
         <button class="icon" title="Edit" data-editinv="${i.id}">✎</button>
         <button class="icon" title="Delete" data-delinv="${i.id}">🗑</button>
       </td>
-    </tr>`).join('')
+    </tr>
+    ${n && open ? `<tr class="detail"><td colspan="8">${linesTableHTML(i)}</td></tr>` : ''}`;
+  }).join('')
     : `<tr><td colspan="8" class="empty">No ${invFilter === 'all' ? '' : invFilter + ' '}invoices for ${year()} yet. Add one above, or bring in your old ones on the Import tab.</td></tr>`;
 
   const clients = [...new Set(S.invoices.map((i) => i.client).filter(Boolean))].sort();
   $('#clientList').innerHTML = clients.map((c) => `<option value="${esc(c)}">`).join('');
 }
 
-function invFormCalc() {
+// Read-only table of an invoice's rows (used in the list and the print view)
+function linesTableHTML(i, forPrint) {
+  const lines = i.lines || [];
+  const show = LINE_COLS.filter(([k]) => !['perDiem', 'expenses'].includes(k) || lines.some((l) => !blankish(l[k])));
+  const tot = (k) => round2(lines.reduce((a, l) => a + num(l[k]), 0));
+  const totalKeys = new Set(['hours', 'ot', 'dt', 'subtotal', 'perDiem', 'expenses', 'total']);
+  const notes = lines.filter((l) => l.expNote).map((l) => `${l.date ? shortDate(l.date) : esc(l.job)}: ${esc(l.expNote)}`);
+  const sum = linesSum(lines);
+  const mismatch = hasOverride(i) && Math.abs(sum - num(i.amountOverride)) > 0.01;
+  return `
+    <table class="lineview${forPrint ? ' print' : ''}">
+      <thead><tr>${show.map(([k, h]) => `<th class="${NUM_KEYS.has(k) ? 'num' : ''}">${forPrint && k === 'hours' ? 'Total Hours' : h}</th>`).join('')}</tr></thead>
+      <tbody>${lines.map((l) => `<tr>${show.map(([k]) => {
+        const v = k === 'total' ? (blankish(l.total) ? Importers.lineTotal(l) || '' : l.total) : l[k];
+        return `<td class="${NUM_KEYS.has(k) ? 'num' : ''}">${esc(fmtCell(k, v))}</td>`;
+      }).join('')}</tr>`).join('')}</tbody>
+      <tfoot><tr>${show.map(([k], idx) => `<td class="${NUM_KEYS.has(k) ? 'num' : ''}">${idx === 0 ? 'Total' : totalKeys.has(k)
+        ? esc(k === 'total' ? money(invAmount(i)) : MONEY_KEYS.has(k) ? money(tot(k)) : String(tot(k)))
+        : ''}</td>`).join('')}</tr></tfoot>
+    </table>
+    ${notes.length ? `<div class="muted small">Expenses: ${notes.join(' · ')}</div>` : ''}
+    ${mismatch && !forPrint ? `<div class="warn-text small">The rows add up to ${money(sum)}; the invoice total billed is ${money(i.amountOverride)}.</div>` : ''}`;
+}
+
+function printInvoice(id) {
+  const i = S.invoices.find((x) => x.id === id);
+  if (!i) return;
+  const area = $('#printArea');
+  const name = S.settings.yourName || '';
+  const body = i.lines && i.lines.length ? linesTableHTML(i, true)
+    : `<table class="lineview print"><thead><tr><th>Date</th><th>Description</th><th class="num">Hours</th><th class="num">Rate</th><th class="num">Total</th></tr></thead>
+       <tbody><tr><td>${esc(i.date ? shortDate(i.date) : '')}</td><td>${esc(i.description)}</td><td class="num">${esc(i.hours)}</td><td class="num">${blankish(i.rate) ? '' : money(i.rate)}</td><td class="num">${money(invAmount(i))}</td></tr></tbody></table>`;
+  area.innerHTML = `
+    <div class="print-head">
+      <span>Name: ${esc(name)}</span><span>Event: ${esc(i.client || '')}</span>
+      <span>Location: ${esc(i.location || '')}</span><span>Invoice number: ${esc(i.number || '')}</span>
+    </div>
+    ${body}
+    <div class="print-actions"><button class="btn primary" id="printNow">Print / save as PDF</button> <button class="btn" id="printClose">Close</button>
+      ${name ? '' : '<span class="muted small">Tip: add your name under “Pay rules &amp; your name” on the invoice form.</span>'}</div>`;
+  area.hidden = false;
+  document.body.classList.add('printing');
+  $('#printNow').onclick = () => window.print();
+  $('#printClose').onclick = closePrint;
+  window.scrollTo(0, 0);
+}
+function closePrint() {
+  $('#printArea').hidden = true;
+  document.body.classList.remove('printing');
+}
+
+// --- editor ---
+let formLines = [];
+
+function newLine(prev) {
+  const l = {
+    date: prev && prev.date ? nextDay(prev.date) : today(),
+    job: prev ? prev.job : '', in: '', out: '', hours: '', ot: '', dt: '',
+    rate: prev && !blankish(prev.rate) ? prev.rate : (S.settings.defaultRate || ''),
+    subtotal: '', perDiem: prev ? prev.perDiem : '', expenses: '', total: '',
+  };
+  if (!blankish(l.rate)) recalcLine(l, 'rate'); else recalcLine(l, 'perDiem');
+  return l;
+}
+const nextDay = (d) => { const [y, m, dd] = d.split('-').map(Number); const t = new Date(Date.UTC(y, m - 1, dd + 1)); return t.toISOString().slice(0, 10); };
+
+function renderLines() {
+  $('#lineRows').innerHTML = formLines.map((l, i) => `
+    <tr data-i="${i}">
+      <td><input type="date" data-k="date" value="${esc(l.date)}"></td>
+      <td><input data-k="job" value="${esc(l.job)}" class="w-job" placeholder="e.g. Media Server / Records"></td>
+      <td><input data-k="in" value="${esc(l.in)}" class="w-time" placeholder="8am"></td>
+      <td><input data-k="out" value="${esc(l.out)}" class="w-time" placeholder="6pm"></td>
+      ${['hours', 'ot', 'dt', 'rate', 'subtotal', 'perDiem', 'expenses', 'total'].map((k) =>
+        `<td><input type="number" step="any" inputmode="decimal" data-k="${k}" value="${esc(l[k])}" class="w-n${k === 'total' ? ' w-total' : ''}"></td>`).join('')}
+      <td><button type="button" class="icon" title="Remove this row" data-delline="${i}">✕</button></td>
+    </tr>${l.expNote ? `<tr class="note-row"><td></td><td colspan="12" class="muted small">Expenses: ${esc(l.expNote)}</td></tr>` : ''}`).join('');
+  renderLineTotals();
+}
+
+function syncRow(tr, l, except) {
+  for (const inp of $$('input[data-k]', tr)) if (inp !== except) inp.value = l[inp.dataset.k] ?? '';
+}
+
+function renderLineTotals() {
   const f = $('#invForm');
-  const h = f.hours.value, r = f.rate.value;
-  const out = $('#inv-calc');
-  if (h !== '' && r !== '') {
-    out.innerHTML = `${num(h)} hrs × ${money(r)} = <strong>${money(num(h) * num(r))}</strong>`;
-    f.amount.value = round2(num(h) * num(r));
-    f.amount.readOnly = true;
-  } else {
-    out.innerHTML = 'Enter hours and rate, or type a flat amount.';
-    f.amount.readOnly = false;
-  }
+  const t = (k) => round2(formLines.reduce((a, l) => a + num(l[k]), 0));
+  const sum = linesSum(formLines);
+  $('#lineTotals').innerHTML = `<tr><td colspan="4">Total</td>${['hours', 'ot', 'dt'].map((k) => `<td class="num">${t(k) || ''}</td>`).join('')}<td></td>
+    ${['subtotal', 'perDiem', 'expenses'].map((k) => `<td class="num">${t(k) ? money(t(k)) : ''}</td>`).join('')}<td class="num"><strong>${money(sum)}</strong></td><td></td></tr>`;
+  const ov = f.amountOverride.value;
+  $('#inv-calc').innerHTML = !blankish(ov) && Math.abs(num(ov) - sum) > 0.01
+    ? `Rows add up to ${money(sum)} · invoice total billed: <strong>${money(ov)}</strong>`
+    : `Invoice total: <strong>${money(sum)}</strong>`;
+  f.amountOverride.placeholder = sum ? `${sum.toFixed(2)} (from rows)` : 'from rows';
+}
+
+function renderRulesSummary() {
+  const R = rules();
+  $('#rulesSummary').textContent = `Pay rules: ${R.dayMin}-hr day minimum · OT ×${R.otMult} after ${R.otAfter} hrs · DT ×${R.dtMult} after ${R.dtAfter} hrs`;
+  for (const k of ['dayMin', 'otAfter', 'dtAfter', 'otMult', 'dtMult']) { const el = $(`#rule-${k}`); if (document.activeElement !== el) el.value = R[k]; }
+  const yn = $('#rule-yourName'); if (document.activeElement !== yn) yn.value = S.settings.yourName || '';
 }
 
 function resetInvForm() {
@@ -290,11 +466,15 @@ function resetInvForm() {
   f.reset();
   f.id.value = '';
   f.date.value = today();
-  if (S.settings.defaultRate) f.rate.value = S.settings.defaultRate;
+  f.amountOverride.value = '';
+  formLines = [newLine()];
+  formLines[0].date = today();
+  renderLines();
   $('#inv-paiddate-wrap').hidden = true;
+  $('#invFormTitle').textContent = 'New invoice';
   $('#invSubmit').textContent = 'Add invoice';
   $('#invCancel').hidden = true;
-  invFormCalc();
+  renderRulesSummary();
 }
 
 function nextInvoiceNumber() {
@@ -308,22 +488,27 @@ function nextInvoiceNumber() {
 function submitInvoice(e) {
   e.preventDefault();
   const f = e.target;
+  const lines = formLines.filter((l) => l.date || l.job || LINE_COLS.some(([k]) => NUM_KEYS.has(k) && !blankish(l[k])));
+  if (!lines.length) { toast('Add at least one day.', true); return; }
+  const dates = lines.map((l) => l.date).filter(Boolean).sort();
   const inv = {
     id: f.id.value || uid(),
     client: f.client.value.trim(),
+    location: f.location.value.trim(),
     number: f.number.value.trim(),
-    date: f.date.value,
+    date: f.date.value || dates[dates.length - 1] || today(),
     description: f.description.value.trim(),
-    hours: f.hours.value === '' ? '' : num(f.hours.value),
-    rate: f.rate.value === '' ? '' : num(f.rate.value),
-    amount: num(f.amount.value),
+    lines: lines.map((l) => ({ ...l })),
+    amountOverride: f.amountOverride.value === '' ? '' : num(f.amountOverride.value),
     status: f.status.value,
     paidDate: f.status.value === 'paid' ? (f.paidDate.value || today()) : '',
   };
-  if (!inv.amount && !(inv.hours && inv.rate)) { toast('Add hours and rate, or an amount.', true); return; }
+  inv.hours = round2(invHours(inv)) || '';
+  inv.rate = mainRate(inv.lines);
   inv.amount = invAmount(inv);
+  if (!inv.amount) { toast('This invoice adds up to $0 — add a rate or amounts.', true); return; }
   const existing = S.invoices.find((i) => i.id === inv.id);
-  if (existing) Object.assign(existing, inv); else S.invoices.push(inv);
+  if (existing) { delete existing.flat; Object.assign(existing, inv); } else S.invoices.push(inv);
   if (inv.rate) S.settings.defaultRate = inv.rate;
   save();
   toast(existing ? 'Invoice updated' : `Invoice added — ${money(inv.amount)}`);
@@ -336,14 +521,61 @@ function editInvoice(id) {
   if (!i) return;
   showTab('invoices');
   const f = $('#invForm');
-  for (const k of ['client', 'number', 'date', 'description', 'hours', 'rate', 'amount', 'status', 'paidDate']) f[k].value = i[k] ?? '';
+  for (const k of ['client', 'location', 'number', 'date', 'description', 'status', 'paidDate']) f[k].value = i[k] ?? '';
   f.id.value = i.id;
+  if (i.lines && i.lines.length) {
+    formLines = i.lines.map((l) => ({ ...l }));
+    f.amountOverride.value = i.amountOverride ?? '';
+  } else {
+    // older single-line invoice → one row
+    const amt = invAmount(i);
+    formLines = [{ date: i.date, job: i.description || '', in: '', out: '', hours: i.hours ?? '', ot: '', dt: '', rate: i.rate ?? '', subtotal: amt, perDiem: '', expenses: '', total: amt }];
+    f.amountOverride.value = '';
+  }
+  renderLines();
   $('#inv-paiddate-wrap').hidden = i.status !== 'paid';
+  $('#invFormTitle').textContent = `Edit invoice${i.number ? ' #' + i.number : ''}`;
   $('#invSubmit').textContent = 'Save changes';
   $('#invCancel').hidden = false;
-  invFormCalc();
   f.scrollIntoView({ behavior: 'smooth' });
   f.client.focus();
+}
+
+function wireLineEditor() {
+  const tbody = $('#lineRows');
+  tbody.addEventListener('input', (e) => {
+    const inp = e.target.closest('input[data-k]');
+    if (!inp) return;
+    const tr = inp.closest('tr[data-i]');
+    const l = formLines[+tr.dataset.i];
+    const k = inp.dataset.k;
+    l[k] = NUM_KEYS.has(k) ? (inp.value === '' ? '' : +inp.value) : inp.value;
+    recalcLine(l, k);
+    syncRow(tr, l, inp);
+    renderLineTotals();
+  });
+  tbody.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-delline]');
+    if (!b) return;
+    formLines.splice(+b.dataset.delline, 1);
+    if (!formLines.length) formLines.push(newLine());
+    renderLines();
+  });
+  $('#addLine').addEventListener('click', () => {
+    formLines.push(newLine(formLines[formLines.length - 1]));
+    renderLines();
+    const rows = $$('#lineRows tr[data-i]');
+    $('input[data-k="in"]', rows[rows.length - 1]).focus();
+  });
+  $('#invForm').amountOverride.addEventListener('input', renderLineTotals);
+  $('#rulesToggle').addEventListener('click', () => { $('#rulesPanel').hidden = !$('#rulesPanel').hidden; });
+  $('#rulesPanel').addEventListener('input', (e) => {
+    const k = e.target.id.replace('rule-', '');
+    if (k === 'yourName') S.settings.yourName = e.target.value;
+    else if (e.target.value !== '') S.settings.payRules = { ...rules(), [k]: +e.target.value };
+    save();
+    renderRulesSummary();
+  });
 }
 
 async function markPaid(id) {
@@ -655,7 +887,7 @@ function renderImport() {
       <td><input type="number" step="any" data-f="amount" data-id="${x._id}" value="${esc(x.amount)}" class="w-num"></td>
       <td><select data-f="status" data-id="${x._id}"><option value="paid" ${x.status === 'paid' ? 'selected' : ''}>Paid</option><option value="pending" ${x.status !== 'paid' ? 'selected' : ''}>Pending</option></select>
         ${x.status === 'paid' ? `<input type="date" data-f="paidDate" data-id="${x._id}" value="${esc(x.paidDate || '')}" title="Date paid (blank = invoice date)">` : ''}</td>
-      <td class="muted small">${esc(x.source)}${dup ? '<div class="warn-text">possible duplicate</div>' : ''}${!x.amount ? '<div class="warn-text">no amount</div>' : ''}${!x.date ? '<div class="warn-text">no date</div>' : ''}</td>
+      <td class="muted small">${esc(x.source)}${x.lines && x.lines.length ? `<div>${x.lines.filter((l) => l.date).length} days${x.location ? ' · ' + esc(x.location) : ''}</div>` : ''}${x.totalMismatch != null ? `<div class="warn-text">rows add to ${money(x.totalMismatch)}</div>` : ''}${dup ? '<div class="warn-text">possible duplicate</div>' : ''}${!x.amount ? '<div class="warn-text">no amount</div>' : ''}${!x.date ? '<div class="warn-text">no date</div>' : ''}</td>
     </tr>`;
   }).join('');
 }
@@ -677,13 +909,18 @@ async function commitImport() {
       fileId = fileIdFor.get(d._file);
     }
     const inv = {
-      id: uid(), client: d.client || '', number: String(d.number || ''), date: d.date || '',
+      id: uid(), client: d.client || '', location: d.location || '', number: String(d.number || ''), date: d.date || '',
       description: d.description || '', hours: d.hours === '' ? '' : num(d.hours), rate: d.rate === '' ? '' : num(d.rate),
       amount: num(d.amount), status: d.status === 'paid' ? 'paid' : 'pending',
       paidDate: d.status === 'paid' ? (d.paidDate || d.date || '') : '', fileId, source: d.source,
     };
-    // Keep the imported total when hours × rate doesn't match it (e.g. extra line items)
-    if (inv.hours !== '' && inv.rate !== '' && inv.amount && Math.abs(inv.hours * inv.rate - inv.amount) > 0.01) inv.flat = true;
+    if (d.lines && d.lines.length) {
+      inv.lines = d.lines.map((l) => ({ ...l }));
+      // keep the total that was actually billed when the rows add up differently
+      inv.amountOverride = Math.abs(linesSum(inv.lines) - num(d.amount)) > 0.01 ? num(d.amount) : '';
+    } else if (inv.hours !== '' && inv.rate !== '' && inv.amount && Math.abs(inv.hours * inv.rate - inv.amount) > 0.01) {
+      inv.flat = true; // keep the imported total when hours × rate doesn't match it
+    }
     if (!inv.amount) inv.amount = invAmount(inv);
     S.invoices.push(inv);
   }
@@ -727,8 +964,12 @@ function exportCSV(kind) {
   const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   let rows;
   if (kind === 'invoices') {
-    rows = [['Date', 'Invoice #', 'Client', 'Description', 'Hours', 'Rate', 'Amount', 'Status', 'Date paid'],
-      ...invoicesInYear().sort((a, b) => (a.date || '').localeCompare(b.date || '')).map((i) => [i.date, i.number, i.client, i.description, i.hours, i.rate, invAmount(i).toFixed(2), i.status, i.paidDate])];
+    rows = [['Date', 'Invoice #', 'Client / event', 'Location', 'Description', 'Days', 'Hours', 'Rate', 'Amount', 'Status', 'Date paid'],
+      ...invoicesInYear().sort((a, b) => (a.date || '').localeCompare(b.date || '')).map((i) => [i.date, i.number, i.client, i.location || '', i.description, (i.lines || []).filter((l) => l.date).length || '', round2(invHours(i)) || '', i.rate, invAmount(i).toFixed(2), i.status, i.paidDate])];
+  } else if (kind === 'lines') {
+    rows = [['Invoice #', 'Client / event', 'Location', ...LINE_COLS.map(([, h]) => h), 'Expense details', 'Invoice status'],
+      ...invoicesInYear().sort((a, b) => (a.date || '').localeCompare(b.date || '')).flatMap((i) => (i.lines && i.lines.length ? i.lines : [{ date: i.date, job: i.description, hours: i.hours, rate: i.rate, total: invAmount(i) }])
+        .map((l) => [i.number, i.client, i.location, ...LINE_COLS.map(([k]) => l[k] ?? ''), l.expNote || '', i.status]))];
   } else {
     rows = [['Date', 'Vendor', 'Category', 'Amount', 'Miles', 'Business %', 'Deductible', 'Notes', 'Receipts attached'],
       ...expensesInYear().sort((a, b) => (a.date || '').localeCompare(b.date || '')).map((e) => [e.date, e.vendor, e.category, e.amount, e.miles, e.businessPct, expDeductible(e).toFixed(2), e.notes, (e.fileIds || []).length])];
@@ -810,13 +1051,18 @@ async function init() {
   // Invoices
   const invForm = $('#invForm');
   invForm.addEventListener('submit', submitInvoice);
-  invForm.addEventListener('input', (e) => { if (['hours', 'rate'].includes(e.target.name)) invFormCalc(); });
   invForm.status.addEventListener('change', () => { $('#inv-paiddate-wrap').hidden = invForm.status.value !== 'paid'; if (!invForm.paidDate.value) invForm.paidDate.value = today(); });
   invForm.client.addEventListener('change', () => {
     const last = [...S.invoices].reverse().find((i) => i.client === invForm.client.value && i.rate);
-    if (last && !invForm.id.value) { invForm.rate.value = last.rate; invFormCalc(); }
+    if (last && !invForm.id.value && formLines.length === 1 && !formLines[0].in) {
+      formLines[0].rate = last.rate; recalcLine(formLines[0], 'rate'); renderLines();
+      if (last.location && !invForm.location.value) invForm.location.value = last.location;
+    }
   });
   $('#invCancel').addEventListener('click', resetInvForm);
+  wireLineEditor();
+  $('#btnCsvLines').addEventListener('click', () => exportCSV('lines'));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('printing')) closePrint(); });
   $('#invNextNum').addEventListener('click', () => { invForm.number.value = nextInvoiceNumber() || '1001'; });
   $$('[data-invfilter]').forEach((b) => b.addEventListener('click', () => {
     invFilter = b.dataset.invfilter;
@@ -894,7 +1140,7 @@ async function init() {
 
   // Global delegated actions
   document.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-markpaid],[data-editinv],[data-delinv],[data-viewfile],[data-editexp],[data-delexp],[data-goto]');
+    const b = e.target.closest('[data-markpaid],[data-editinv],[data-delinv],[data-viewfile],[data-editexp],[data-delexp],[data-goto],[data-toggleinv],[data-printinv]');
     if (!b) return;
     if (b.dataset.markpaid) markPaid(b.dataset.markpaid);
     else if (b.dataset.editinv) editInvoice(b.dataset.editinv);
@@ -903,6 +1149,8 @@ async function init() {
     else if (b.dataset.editexp) editExpense(b.dataset.editexp);
     else if (b.dataset.delexp) deleteExpense(b.dataset.delexp);
     else if (b.dataset.goto) showTab(b.dataset.goto);
+    else if (b.dataset.toggleinv) { const id = b.dataset.toggleinv; expanded.has(id) ? expanded.delete(id) : expanded.add(id); renderInvoices(); }
+    else if (b.dataset.printinv) printInvoice(b.dataset.printinv);
   });
 
   setupPageDrop();

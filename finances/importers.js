@@ -288,6 +288,7 @@ const Importers = (() => {
         const merged = [];
         for (const it of r.items) {
           const last = merged[merged.length - 1];
+          if (last && Math.abs(it.x - last.x) < 2 && it.s === last.s) continue; // same text printed twice on top of itself
           if (last && it.x - (last.x + last.w) < 6) {
             last.s += (it.x - (last.x + last.w) > 1 ? ' ' : '') + it.s;
             last.w = it.x + it.w - last.x;
@@ -308,21 +309,26 @@ const Importers = (() => {
   }
 
   // Invoices made from a spreadsheet table (Numbers → PDF): one invoice per page with a header row
-  // like "Date | Job Title | In | Out | Total Hours | OT | DT | Rate | Subtotal | Expenses | Total"
-  // and a totals row at the bottom.
+  // like "Date | Job Title | In | Out | Total Hours | OT | DT | Rate | Subtotal | Per diem | Expenses | Total"
+  // and a totals row at the bottom. Every row is kept as a line item.
   const COLS = [
     ['date', /^date$/i],
     ['job', /job|title|descri|discri|service|task|role/i],
+    ['in', /^(time\s*)?in$/i],
+    ['out', /^(time\s*)?out$/i],
     ['hours', /^(total\s*)?h(ou)?rs?$/i],
     ['ot', /^ot$|overtime/i],
     ['dt', /^dt$|double/i],
     ['rate', /^rate$/i],
     ['subtotal', /sub\s*-?total/i],
+    ['perDiem', /per\s*-?\s*di[ae]m/i],
     ['total', /^(grand\s*)?total$|amount\s*due|^amount$/i],
   ];
-  const EXTRA_COL = /per\s*-?\s*di[ae]m|expense|flight|uber|lyft|hotel|cost|mileage|travel/i;
+  const EXTRA_COL = /expense|flight|uber|lyft|hotel|cost|mileage|travel|parking|gas|bag/i;
   const isDateText = (s) => /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b/.test(s);
   const numOf = (s) => { const m = String(s).replace(/[$,\s]/g, '').match(/^-?\d+(\.\d+)?$/); return m ? parseFloat(m[0]) : null; };
+  const LINE_NUMS = ['hours', 'ot', 'dt', 'rate', 'subtotal', 'perDiem', 'expenses', 'total'];
+  const lineHasNumbers = (l) => LINE_NUMS.some((k) => l[k] !== '' && l[k] != null);
 
   function parseTablePage(page, knownNames) {
     const rows = page.rows;
@@ -339,9 +345,8 @@ const Importers = (() => {
       const key = (COLS.find(([, re]) => re.test(name)) || [])[0] || (EXTRA_COL.test(name) ? 'extra' : 'other');
       return { key, name, start: h.x - 4, end: i + 1 < header.length ? header[i + 1].x - 4 : Infinity };
     });
-    // a "Total" header that comes before Hours is "Total Hours" split oddly; keep the last "total" as the invoice total
-    const totalCols = cols.filter((c) => c.key === 'total');
-    totalCols.slice(0, -1).forEach((c) => (c.key = 'other'));
+    // only the last "Total" column is the line total
+    cols.filter((c) => c.key === 'total').slice(0, -1).forEach((c) => (c.key = 'other'));
     const firstStart = Math.min(...cols.map((c) => c.start));
     const colAt = (it) => {
       const cx = it.x + it.w / 2;
@@ -353,41 +358,58 @@ const Importers = (() => {
       for (const it of r.items) { const col = colAt(it); (c[col.key] ||= []).push({ ...it, col: col.name }); }
       return c;
     };
+    const txt = (c, k) => (c[k] || []).map((i) => i.s.trim()).join(' ').trim();
+    const nOf = (c, k) => { const v = (c[k] || []).map((i) => numOf(i.s)).filter((x) => x != null); return v.length ? v[v.length - 1] : ''; };
+
+    function toLine(c) {
+      const dateText = txt(c, 'date');
+      const isDate = isDateText(dateText);
+      const extras = (c.extra || []).map((i) => ({ name: i.col, v: numOf(i.s) })).filter((e) => e.v);
+      const expenses = extras.reduce((a, e) => a + e.v, 0);
+      const label = !isDate ? dateText : '';
+      return {
+        date: isDate ? parseDate(dateText) : '',
+        job: [label, txt(c, 'job')].filter(Boolean).join(' '),
+        in: txt(c, 'in'), out: txt(c, 'out'),
+        hours: nOf(c, 'hours'), ot: nOf(c, 'ot'), dt: nOf(c, 'dt'), rate: nOf(c, 'rate'),
+        subtotal: nOf(c, 'subtotal'), perDiem: nOf(c, 'perDiem'),
+        expenses: expenses ? round2(expenses) : '',
+        expNote: extras.map((e) => ({ ...e, name: e.name.replace(/^expenses?\s*/i, '') })).filter((e) => e.name).map((e) => `${e.name} ${e.v.toFixed(2)}`).join(', '),
+        total: nOf(c, 'total'),
+        _label: !!label,
+      };
+    }
 
     // Body rows: drop a trailing page number ("1", "2" alone near the bottom)
     let body = rows.slice(hi + 1);
     while (body.length && body[body.length - 1].items.length === 1 && /^\d{1,2}$/.test(body[body.length - 1].items[0].s.trim())) body = body.slice(0, -1);
 
-    const days = [];
+    const lines = [];
     let totalsRow = null;
-    for (const r of body) {
+    body.forEach((r, idx) => {
       const c = cellsOf(r);
-      const dateText = (c.date || []).map((i) => i.s).join(' ');
-      if (isDateText(dateText) || isDateText(r.items[0].s)) {
-        days.push({ date: parseDate(dateText || r.items[0].s), c, job: (c.job || []).map((i) => i.s).join(' ') });
-      } else if (r.items.some((i) => numOf(i.s) != null)) {
-        totalsRow = c; // last numeric row without a date
-      } else if (days.length && c.job) {
-        days[days.length - 1].job += ' ' + c.job.map((i) => i.s).join(' '); // wrapped job title
+      const hasDateCol = !!txt(c, 'date');
+      const hasNums = r.items.some((i) => numOf(i.s) != null);
+      if (hasDateCol) {
+        lines.push(toLine(c));
+      } else if (hasNums) {
+        // The last numeric row without a date is the totals row; any other one is an undated line
+        const laterNumeric = body.slice(idx + 1).some((r2) => { const c2 = cellsOf(r2); return !txt(c2, 'date') && r2.items.some((i) => numOf(i.s) != null); });
+        if (laterNumeric) lines.push(toLine(c)); else totalsRow = c;
+      } else if (lines.length && c.job) {
+        const prev = lines[lines.length - 1];
+        prev.job = (prev.job + ' ' + txt(c, 'job')).trim(); // wrapped job title
       }
-    }
-    if (!days.length) return null;
+    });
+    // drop all-blank template rows
+    const kept = lines.filter((l) => l.date || l.job || lineHasNumbers(l) && LINE_NUMS.some((k) => num0(l[k])));
+    if (!kept.some((l) => l.date)) return null;
 
-    const n = (c, key) => { const v = (c[key] || []).map((i) => numOf(i.s)).filter((x) => x != null); return v.length ? v[v.length - 1] : null; };
-    const lastNum = (c) => { const all = Object.values(c).flat().sort((a, b) => a.x - b.x).map((i) => numOf(i.s)).filter((x) => x != null); return all.length ? all[all.length - 1] : null; };
-
-    let amount = totalsRow ? (n(totalsRow, 'total') ?? n(totalsRow, 'subtotal') ?? lastNum(totalsRow)) : null;
-    if (amount == null) {
-      const s = days.reduce((a, d) => a + (n(d.c, 'total') ?? n(d.c, 'subtotal') ?? 0), 0);
-      amount = s || null;
-    }
-    let hours = totalsRow ? n(totalsRow, 'hours') : null;
-    if (!hours) hours = round2(days.reduce((a, d) => a + (n(d.c, 'hours') || 0), 0)) || '';
-    const rates = days.map((d) => n(d.c, 'rate')).filter((x) => x);
-    const rateCounts = {}; rates.forEach((r) => (rateCounts[r] = (rateCounts[r] || 0) + 1));
-    const rate = rates.length ? Number(Object.entries(rateCounts).sort((a, b) => b[1] - a[1])[0][0]) : '';
-    const labor = totalsRow ? n(totalsRow, 'subtotal') : null;
-    const ot = totalsRow ? n(totalsRow, 'ot') : null;
+    const totals = totalsRow ? {
+      hours: nOf(totalsRow, 'hours'), ot: nOf(totalsRow, 'ot'), dt: nOf(totalsRow, 'dt'),
+      subtotal: nOf(totalsRow, 'subtotal'), total: nOf(totalsRow, 'total'),
+      last: (() => { const all = Object.values(totalsRow).flat().sort((a, b) => a.x - b.x).map((i) => numOf(i.s)).filter((x) => x != null); return all.length ? all[all.length - 1] : ''; })(),
+    } : null;
 
     // Event / location / invoice number from the lines above the table
     const meta = rows.slice(0, hi).map((r) => r.text).join('   |   ');
@@ -401,30 +423,45 @@ const Importers = (() => {
       .filter((s) => !/^name\s*:/i.test(s) && !knownNames.has(s.toLowerCase()))
       .filter((s) => !/^(event|location)\s*:?$/i.test(s))
       .map((s) => s.replace(/^(event|location)\s*:\s*/i, ''));
-    const event = segs[0] || '';
-    const location = segs.slice(1).join(', ');
 
-    const seen = new Set();
-    const jobs = days.map((d) => d.job.replace(/\s+/g, ' ').replace(/\s*\/\s*$/, '').trim())
-      .filter((j) => j && !/^travel( day)?$/i.test(j) && !seen.has(j.toLowerCase()) && seen.add(j.toLowerCase()));
-    const extras = labor != null && amount != null && amount - labor > 0.01 ? round2(amount - labor) : 0;
-    const dates = days.map((d) => d.date).filter(Boolean).sort();
     return {
-      number, client: event, date: dates[dates.length - 1] || '', description: '',
-      hours, rate, amount: amount != null ? round2(amount) : '', status: '',
-      _dates: dates.join(','), _pages: [page.number], _jobs: jobs, _location: location, _extras: extras, _ot: ot,
+      number, client: segs[0] || '', location: segs.slice(1).join(', '),
+      lines: kept, totals, _pages: [page.number],
+      _dates: kept.map((l) => l.date).filter(Boolean).join(','),
     };
   }
+  const num0 = (v) => (v === '' || v == null ? 0 : Number(v));
 
-  function describe(d) {
-    const dates = d._dates ? d._dates.split(',') : [];
-    const parts = [];
-    if (d._jobs.length) parts.push(d._jobs.join(', '));
-    if (d._location) parts.push(d._location);
-    if (dates.length > 1) parts.push(`${dates[0]} → ${dates[dates.length - 1]}`);
-    if (d._extras) parts.push(`incl. $${d._extras.toFixed(2)} per diem/expenses`);
-    if (d._ot) parts.push(`${d._ot} OT hrs`);
-    return parts.join(' · ');
+  // A line's total: the invoice's own Total column, or subtotal + per diem + expenses
+  const lineTotal = (l) => (l.total !== '' && l.total != null ? num0(l.total) : num0(l.subtotal) + num0(l.perDiem) + num0(l.expenses));
+
+  function finishInvoice(d) {
+    // merge wrapped labels like "Not sure but the" / "difference" / "between check" into one line
+    const lines = [];
+    for (const l of d.lines) {
+      const prev = lines[lines.length - 1];
+      if (prev && !l.date && !lineHasNumbers(l) && !prev.date && l.job) { prev.job = `${prev.job} ${l.job}`.trim(); continue; }
+      lines.push(l);
+    }
+    lines.forEach((l) => { delete l._label; l.job = l.job.replace(/\s+/g, ' ').replace(/\s*\/\s*$/, '').trim(); });
+    const dates = lines.map((l) => l.date).filter(Boolean).sort();
+    const sum = round2(lines.reduce((a, l) => a + lineTotal(l), 0));
+    const fromTotals = d.totals ? (d.totals.total !== '' ? d.totals.total : d.totals.subtotal !== '' ? d.totals.subtotal : d.totals.last) : '';
+    const amount = fromTotals !== '' ? round2(fromTotals) : sum;
+    const hours = round2(lines.reduce((a, l) => a + num0(l.hours), 0));
+    const rates = lines.map((l) => l.rate).filter((x) => x);
+    const counts = {}; rates.forEach((r) => (counts[r] = (counts[r] || 0) + 1));
+    const seen = new Set();
+    const jobs = lines.filter((l) => l.date).map((l) => l.job)
+      .filter((j) => j && !/^travel( day)?$/i.test(j) && !seen.has(j.toLowerCase()) && seen.add(j.toLowerCase()));
+    return {
+      number: d.number, client: d.client, location: d.location,
+      date: dates[dates.length - 1] || '', description: jobs.join(', '),
+      hours: hours || '', rate: rates.length ? Number(Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0]) : '',
+      amount, lines, status: '', _pages: d._pages,
+      // the printed total wins if the rows don't add up to it
+      totalMismatch: Math.abs(sum - amount) > 0.01 ? sum : null,
+    };
   }
 
   function parseTablePdf(pages, text) {
@@ -434,18 +471,23 @@ const Importers = (() => {
       const inv = parseTablePage(pg, knownNames);
       if (!inv) continue;
       const prev = out[out.length - 1];
-      // A wide table split across two pages: same dates, one half has hours, the other the money
-      if (prev && prev._dates === inv._dates) {
-        for (const k of ['number', 'client', 'rate', 'hours', '_location', '_ot']) if (!prev[k] && inv[k]) prev[k] = inv[k];
-        for (const j of inv._jobs) if (!prev._jobs.some((x) => x.toLowerCase() === j.toLowerCase())) prev._jobs.push(j);
-        if ((inv.amount || 0) > (prev.amount || 0)) { prev.amount = inv.amount; prev._extras = inv._extras; }
+      // A wide table split across two pages: same dates and rows; combine them column by column
+      if (prev && prev._dates === inv._dates && prev.lines.length === inv.lines.length) {
+        prev.lines.forEach((l, i) => {
+          const o = inv.lines[i];
+          for (const k of Object.keys(o)) if ((l[k] === '' || l[k] == null) && o[k] !== '' && o[k] != null) l[k] = o[k];
+        });
+        for (const k of ['number', 'client', 'location']) if (!prev[k] && inv[k]) prev[k] = inv[k];
+        if (inv.totals) {
+          prev.totals ||= {};
+          for (const k of Object.keys(inv.totals)) if (inv.totals[k] !== '' && (prev.totals[k] === '' || prev.totals[k] == null || k === 'last' || k === 'total')) prev.totals[k] = inv.totals[k];
+        }
         prev._pages.push(pg.number);
         continue;
       }
       out.push(inv);
     }
-    // ignore blank template pages (no money and no hours)
-    return out.filter((d) => d.amount || d.hours).map((d) => ({ ...d, description: describe(d) }));
+    return out.map(finishInvoice).filter((d) => d.amount || d.hours);
   }
 
   // ---------- public entry points ----------
@@ -507,5 +549,5 @@ const Importers = (() => {
     try { return parseReceiptText(await pdfText(file)); } catch (e) { console.warn(e); return {}; }
   }
 
-  return { readInvoiceFile, readReceiptFile, tableToInvoices, parseDate, parseMoney, guessField, parseInvoiceText, parseReceiptText, kindOf };
+  return { lineTotal, readInvoiceFile, readReceiptFile, tableToInvoices, parseDate, parseMoney, guessField, parseInvoiceText, parseReceiptText, kindOf };
 })();
