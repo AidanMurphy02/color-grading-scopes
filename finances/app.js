@@ -39,7 +39,7 @@ const DB = (() => {
 // ============ state ============
 const CATEGORIES = [
   'Equipment & gear', 'Software & subscriptions', 'Computer & tech', 'Home office', 'Internet & phone',
-  'Vehicle mileage', 'Travel', 'Meals (50%)', 'Advertising & marketing', 'Contract labor',
+  'Vehicle mileage', 'Vehicle (actual costs)', 'Travel', 'Meals (50%)', 'Advertising & marketing', 'Contract labor',
   'Professional services', 'Education & training', 'Insurance', 'Office supplies', 'Rent & studio',
   'Bank & payment fees', 'Other',
 ];
@@ -840,8 +840,33 @@ async function viewFile(id) {
 // ============ import ============
 let importBatch = { drafts: [], tables: [] };
 
+// A write-off list (JSON with kind "writeoffs") is added to what's already here, never replacing it.
+// Items whose id is already in the tracker are skipped, so adding the same list twice is harmless.
+async function readWriteoffPack(file) {
+  if (!/\.json$/i.test(file.name) && file.type !== 'application/json') return null;
+  let j; try { j = JSON.parse(await file.text()); } catch { return null; }
+  return j && j.app === 'finances' && j.kind === 'writeoffs' && Array.isArray(j.expenses) ? j : null;
+}
+function addWriteoffPack(j) {
+  const have = new Set(S.expenses.map((e) => e.id));
+  const fresh = j.expenses.filter((e) => e && e.date && !have.has(e.id)).map((e) => ({
+    id: e.id || uid(), date: e.date, vendor: e.vendor || '', category: CATEGORIES.includes(e.category) ? e.category : 'Other',
+    amount: e.amount ?? '', miles: e.miles ?? '', businessPct: e.businessPct ?? 100, notes: e.notes || '', fileIds: [],
+  }));
+  S.expenses.push(...fresh);
+  save(); render();
+  const skipped = j.expenses.length - fresh.length;
+  toast(fresh.length ? `Added ${fresh.length} write-off${fresh.length > 1 ? 's' : ''}${skipped ? ` (${skipped} were already here)` : ''}. Your invoices weren't changed.`
+    : 'Those write-offs are already in your tracker.');
+  if (fresh.length) showTab('taxes');
+}
+
 async function handleImportFiles(files) {
   files = [...files];
+  if (!files.length) return;
+  const rest = [];
+  for (const f of files) { const pack = await readWriteoffPack(f); if (pack) addWriteoffPack(pack); else rest.push(f); }
+  files = rest;
   if (!files.length) return;
   $('#imp-status').textContent = `Reading ${files.length} file${files.length > 1 ? 's' : ''}…`;
   const errors = [];
@@ -954,6 +979,7 @@ async function exportBackup() {
 async function restoreBackup(file) {
   try {
     const j = JSON.parse(await file.text());
+    if (j.app === 'finances' && j.kind === 'writeoffs') return addWriteoffPack(j);
     if (j.app !== 'finances' || !j.state) throw new Error('This is not a backup from this tracker.');
     if (!confirm(`Replace everything here with the backup from ${prettyDate(j.exported.slice(0, 10))}? (${j.state.invoices.length} invoices, ${j.state.expenses.length} write-offs)`)) return;
     await DB.clearAll();
