@@ -373,7 +373,7 @@ function linesTableHTML(i, forPrint) {
         const v = k === 'total' ? (blankish(l.total) ? Importers.lineTotal(l) || '' : l.total) : l[k];
         return `<td class="${NUM_KEYS.has(k) ? 'num' : ''}">${esc(fmtCell(k, v))}</td>`;
       }).join('')}</tr>`).join('')}</tbody>
-      <tfoot><tr>${show.map(([k], idx) => `<td class="${NUM_KEYS.has(k) ? 'num' : ''}">${idx === 0 ? 'Total' : totalKeys.has(k)
+      <tfoot><tr>${show.map(([k], idx) => `<td class="${NUM_KEYS.has(k) ? 'num' : ''}">${idx === 0 ? 'Total' : totalKeys.has(k) && (k === 'total' || lines.some((l) => !blankish(l[k])))
         ? esc(k === 'total' ? money(invAmount(i)) : MONEY_KEYS.has(k) ? money(tot(k)) : String(tot(k)))
         : ''}</td>`).join('')}</tr></tfoot>
     </table>
@@ -880,16 +880,20 @@ function renderImport() {
     <tr class="${x._include ? '' : 'off'}">
       <td><input type="checkbox" data-inc="${x._id}" ${x._include ? 'checked' : ''}></td>
       <td><input type="date" data-f="date" data-id="${x._id}" value="${esc(x.date)}"></td>
-      <td><input data-f="number" data-id="${x._id}" value="${esc(x.number)}" size="6"></td>
-      <td><input data-f="client" data-id="${x._id}" value="${esc(x.client)}"></td>
+      <td><input data-f="number" data-id="${x._id}" value="${esc(x.number)}" class="w-invnum"></td>
+      <td><input data-f="client" data-id="${x._id}" value="${esc(x.client)}" placeholder="add later"></td>
       <td><input type="number" step="any" data-f="hours" data-id="${x._id}" value="${esc(x.hours)}" class="w-num"></td>
       <td><input type="number" step="any" data-f="rate" data-id="${x._id}" value="${esc(x.rate)}" class="w-num"></td>
       <td><input type="number" step="any" data-f="amount" data-id="${x._id}" value="${esc(x.amount)}" class="w-num"></td>
       <td><select data-f="status" data-id="${x._id}"><option value="paid" ${x.status === 'paid' ? 'selected' : ''}>Paid</option><option value="pending" ${x.status !== 'paid' ? 'selected' : ''}>Pending</option></select>
-        ${x.status === 'paid' ? `<input type="date" data-f="paidDate" data-id="${x._id}" value="${esc(x.paidDate || '')}" title="Date paid (blank = invoice date)">` : ''}</td>
+        ${x.status === 'paid' ? `<label class="paidon">paid on <input type="date" data-f="paidDate" data-id="${x._id}" value="${esc(x.paidDate || x.date || '')}"></label>` : ''}</td>
       <td class="muted small">${esc(x.source)}${x.lines && x.lines.length ? `<div>${x.lines.filter((l) => l.date).length} days${x.location ? ' · ' + esc(x.location) : ''}</div>` : ''}${x.totalMismatch != null ? `<div class="warn-text">rows add to ${money(x.totalMismatch)}</div>` : ''}${dup ? '<div class="warn-text">possible duplicate</div>' : ''}${!x.amount ? '<div class="warn-text">no amount</div>' : ''}${!x.date ? '<div class="warn-text">no date</div>' : ''}</td>
-    </tr>`;
+    </tr>
+    ${x.lines && x.lines.length && importBatch.showDays !== false ? `<tr class="review-days ${x._include ? '' : 'off'}"><td></td><td colspan="8">${linesTableHTML({ ...x, amountOverride: x.totalMismatch != null ? x.amount : '' })}</td></tr>` : ''}`;
   }).join('');
+  const tg = $('#impToggleDays');
+  tg.hidden = !d.some((x) => x.lines && x.lines.length);
+  tg.textContent = importBatch.showDays === false ? 'Show every day' : 'Hide days';
 }
 const cellPreview = (c) => (c instanceof Date ? c.toISOString().slice(0, 10) : c == null ? '' : String(c)).slice(0, 40);
 
@@ -1092,6 +1096,7 @@ async function init() {
   $('#impCommit').addEventListener('click', commitImport);
   $('#impAllPaid').addEventListener('click', () => { importBatch.drafts.forEach((d) => (d.status = 'paid')); renderImport(); });
   $('#impAllPending').addEventListener('click', () => { importBatch.drafts.forEach((d) => (d.status = 'pending')); renderImport(); });
+  $('#impToggleDays').addEventListener('click', () => { importBatch.showDays = importBatch.showDays === false; renderImport(); });
   $('#impClear').addEventListener('click', () => { importBatch = { drafts: [], tables: [] }; renderImport(); });
   $('#impAll').addEventListener('change', (e) => { importBatch.drafts.forEach((d) => (d._include = e.target.checked)); renderImport(); });
   $('#panel-import').addEventListener('change', (e) => {

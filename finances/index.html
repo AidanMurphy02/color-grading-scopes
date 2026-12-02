@@ -245,12 +245,13 @@
       <div class="row between wrap">
         <h2>Review before importing</h2>
         <div class="row"><span class="muted" id="imp-count"></span>
+          <button class="btn ghost" id="impToggleDays">Hide days</button>
           <button class="btn ghost" id="impAllPaid">All paid</button>
           <button class="btn ghost" id="impAllPending">All pending</button>
           <button class="btn ghost" id="impClear">Clear</button>
           <button class="btn primary" id="impCommit">Import selected</button></div>
       </div>
-      <p class="muted small">Everything is editable. PDF details are read automatically and may need a quick check.</p>
+      <p class="muted small">Each invoice's days are shown underneath it. The top line of each invoice is editable (client can be filled in later); after importing, every day can be edited from the Invoices tab with ✎.</p>
       <div class="scroll">
         <table class="data review">
           <thead><tr><th><input type="checkbox" id="impAll" checked title="Select all"></th><th>Date</th><th>#</th><th>Client</th><th>Hours</th><th>Rate</th><th>Amount</th><th>Status</th><th>From</th></tr></thead>

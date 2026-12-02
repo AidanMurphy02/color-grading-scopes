@@ -237,6 +237,11 @@ table.review input, table.review select { font-size: 13.5px; padding: 5px 6px; }
 table.review input.w-num { width: 90px; }
 table.review td { padding: 6px 4px; }
 table.review tr.off td { opacity: .45; }
+table.review input.w-invnum { width: 96px; }
+table.review .paidon { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: 11.5px; font-weight: 500; }
+table.review tr.review-days > td { padding: 0 6px 16px; border-bottom: 2px solid var(--border); }
+table.review tr.review-days table.lineview { font-size: 12.5px; }
+table.review tr.review-days table.lineview td, table.review tr.review-days table.lineview th { padding: 3px 6px; }
 
 /* ---------- dialogs & toast ---------- */
 dialog { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); padding: 18px; max-width: 92vw; }
