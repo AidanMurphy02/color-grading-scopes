@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Finances — invoices &amp; taxes</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">Finances</div>
+  <nav class="tabs" role="tablist">
+    <button class="tab" data-tab="overview">Overview</button>
+    <button class="tab" data-tab="invoices">Invoices</button>
+    <button class="tab" data-tab="taxes">Taxes &amp; write-offs</button>
+    <button class="tab" data-tab="import">Import</button>
+    <button class="tab" data-tab="backup">Backup</button>
+  </nav>
+  <label class="yearpick">Year <select id="yearSelect"></select></label>
+</header>
+
+<main>
+  <!-- ================= OVERVIEW ================= -->
+  <section class="panel" id="panel-overview">
+    <div class="tiles" id="ov-tiles"></div>
+    <p class="setaside" id="ov-setaside"></p>
+    <div class="grid2">
+      <div class="card">
+        <div class="row between">
+          <h2>Income by month</h2>
+          <div class="legend"><span class="key paid"></span>Paid <span class="key pending"></span>Pending</div>
+        </div>
+        <div id="ov-chart" class="chart"></div>
+        <details class="tableview"><summary>Show as table</summary><div id="ov-chart-table"></div></details>
+      </div>
+      <div class="card">
+        <div class="row between"><h2>Waiting on payment</h2><button class="btn tiny ghost" data-goto="invoices">All invoices →</button></div>
+        <ul class="list" id="ov-pending"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= INVOICES ================= -->
+  <section class="panel" id="panel-invoices" hidden>
+    <form class="card form" id="invForm" autocomplete="off">
+      <h2>New invoice</h2>
+      <input type="hidden" name="id">
+      <div class="fields">
+        <label class="span2">Client <input name="client" list="clientList" placeholder="Who's paying?" required></label>
+        <label>Invoice #
+          <span class="inline"><input name="number" placeholder="e.g. 1042"><button type="button" class="btn tiny ghost" id="invNextNum" title="Use the next number">Next</button></span>
+        </label>
+        <label>Date <input name="date" type="date" required></label>
+        <label class="span4">What was it for? <input name="description" placeholder="e.g. Color grade — 30s spot, 2 revisions"></label>
+        <label>Hours <input name="hours" type="number" step="0.25" min="0" inputmode="decimal" placeholder="0"></label>
+        <label>Rate ($/hr) <input name="rate" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00"></label>
+        <label>Amount ($) <input name="amount" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00"></label>
+        <label>Status
+          <select name="status"><option value="pending">Pending</option><option value="paid">Paid</option></select>
+        </label>
+        <label id="inv-paiddate-wrap" hidden>Date paid <input name="paidDate" type="date"></label>
+      </div>
+      <div class="calc" id="inv-calc"></div>
+      <div class="row">
+        <button class="btn primary" id="invSubmit">Add invoice</button>
+        <button type="button" class="btn ghost" id="invCancel" hidden>Cancel</button>
+      </div>
+      <datalist id="clientList"></datalist>
+    </form>
+
+    <div class="card">
+      <div class="row between wrap">
+        <div class="seg">
+          <button class="on" data-invfilter="all">All</button>
+          <button data-invfilter="pending">Pending</button>
+          <button data-invfilter="paid">Paid</button>
+        </div>
+        <input type="search" id="invSearch" placeholder="Search client, #, description">
+      </div>
+      <div class="summary" id="inv-summary"></div>
+      <div class="scroll">
+        <table class="data">
+          <thead><tr><th>Date</th><th>Invoice</th><th>Client</th><th class="num">Hours</th><th class="num">Rate</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
+          <tbody id="inv-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= TAXES ================= -->
+  <section class="panel" id="panel-taxes" hidden>
+    <div class="grid2 taxtop">
+      <div class="card hero" id="tax-headline"></div>
+      <div class="card">
+        <h2>Quarterly estimated payments</h2>
+        <p class="muted small">If you'll owe $1,000+ the IRS expects payments through the year (Form 1040-ES). Even split shown.</p>
+        <ul class="quarters" id="tax-quarters"></ul>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>How it's figured</h2>
+        <table class="breakdown"><tbody id="tax-breakdown"></tbody></table>
+      </div>
+      <form class="card form" id="taxSettings" onsubmit="return false">
+        <h2>Your situation</h2>
+        <div class="fields two">
+          <label>Filing status
+            <select name="filingStatus">
+              <option value="single">Single</option>
+              <option value="mfj">Married filing jointly</option>
+              <option value="hoh">Head of household</option>
+            </select>
+          </label>
+          <label>State income tax rate (%)
+            <input name="stateRate" type="number" step="0.01" min="0" max="20" inputmode="decimal">
+            <span class="hint">Rough flat rate. 0 for TX, FL, WA, NV, TN…</span>
+          </label>
+          <label>Other income this year ($)
+            <input name="otherIncome" type="number" step="0.01" min="0" inputmode="decimal">
+            <span class="hint">W-2 job, interest, etc. (and spouse's if filing jointly)</span>
+          </label>
+          <label>…of which W-2 wages ($)
+            <input name="w2Wages" type="number" step="0.01" min="0" inputmode="decimal">
+            <span class="hint">Needed for the Social Security cap</span>
+          </label>
+          <label>Tax withheld from paychecks ($)
+            <input name="withholding" type="number" step="0.01" min="0" inputmode="decimal">
+          </label>
+          <label>Estimated payments already made ($)
+            <input name="estimatedPaid" type="number" step="0.01" min="0" inputmode="decimal">
+          </label>
+          <label>Mileage rate ($/mile)
+            <input name="mileageRate" type="number" step="0.005" min="0" inputmode="decimal">
+            <span class="hint">IRS standard rate — check irs.gov for the year</span>
+          </label>
+          <label class="check"><input type="checkbox" name="includePending"> Include pending invoices in the estimate</label>
+        </div>
+        <p class="muted small">This is an estimate for planning — it covers self-employment tax, the standard deduction and the 20% business income deduction. It doesn't include credits, itemized deductions, retirement contributions or health insurance. Check with a tax pro before you file.</p>
+      </form>
+    </div>
+
+    <h2 class="section">Write-offs</h2>
+    <div class="grid2">
+      <div class="card">
+        <div class="drop" id="receiptDrop" tabindex="0" role="button" aria-label="Add receipts">
+          <div class="drop-icon">⬇</div>
+          <div><strong>Drop receipts here</strong> — photos, screenshots or PDFs</div>
+          <div class="muted small">or click to choose. Each file becomes a write-off; PDFs get their total read automatically.</div>
+          <input type="file" id="receiptInput" multiple accept="image/*,.pdf,.heic,.heif" hidden>
+        </div>
+        <p class="needs-banner" id="exp-needs" hidden></p>
+      </div>
+
+      <form class="card form" id="expForm" autocomplete="off">
+        <h2>Type one in</h2>
+        <input type="hidden" name="id">
+        <div class="fields two">
+          <label>Date <input name="date" type="date" required></label>
+          <label>Category <select name="category"></select></label>
+          <label class="span2">Vendor / what <input name="vendor" placeholder="e.g. DaVinci Resolve Studio, B&H, Adobe"></label>
+          <label id="exp-amount-wrap">Amount ($) <input name="amount" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00"></label>
+          <label id="exp-miles-wrap" hidden>Miles <input name="miles" type="number" step="0.1" min="0" inputmode="decimal" placeholder="0"><span class="hint" id="exp-mileage-note"></span></label>
+          <label>Business use (%) <input name="businessPct" type="number" step="1" min="0" max="100" inputmode="numeric"><span class="hint">e.g. 70 for a phone you also use personally</span></label>
+          <label class="span2">Notes <input name="notes" placeholder="optional"></label>
+          <label class="span2 filepick">Attach receipt <input type="file" id="expAttach" multiple accept="image/*,.pdf,.heic,.heif"><span class="hint" id="exp-attached"></span></label>
+        </div>
+        <p class="hint" id="exp-meals-note" hidden>Business meals are 50% deductible — that's applied automatically.</p>
+        <div class="row">
+          <button class="btn primary" id="expSubmit">Add write-off</button>
+          <button type="button" class="btn ghost" id="expCancel" hidden>Cancel</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="summary" id="exp-summary"></div>
+      <div class="scroll">
+        <table class="data">
+          <thead><tr><th>Receipt</th><th>Date</th><th>Vendor</th><th>Category</th><th class="num">Amount</th><th class="num">Deductible</th><th></th></tr></thead>
+          <tbody id="exp-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= IMPORT ================= -->
+  <section class="panel" id="panel-import" hidden>
+    <div class="card">
+      <h2>Bring in your existing invoices</h2>
+      <ol class="steps">
+        <li>Drop your <strong>Numbers</strong> files (.numbers), Excel/CSV exports, or <strong>PDF</strong> invoices below — as many as you like at once.</li>
+        <li>For spreadsheets with one invoice per row, confirm which column is which.</li>
+        <li>Check the list, fix anything that's off, and press <strong>Import</strong>.</li>
+      </ol>
+      <div class="drop big" id="importDrop" tabindex="0" role="button" aria-label="Choose invoice files">
+        <div class="drop-icon">⬇</div>
+        <div><strong>Drop invoice files here</strong></div>
+        <div class="muted small">.numbers · .xlsx · .csv · .pdf — files stay on this device, nothing is uploaded</div>
+        <input type="file" id="importInput" multiple accept=".numbers,.xlsx,.xls,.csv,.tsv,.ods,.pdf" hidden>
+      </div>
+      <div class="row">
+        <label class="small">Invoices without a paid/pending column are
+          <select id="impDefaultStatus"><option value="paid">Paid</option><option value="pending">Pending</option></select>
+        </label>
+      </div>
+      <div id="imp-status"></div>
+      <details class="muted small help">
+        <summary>A .numbers file won't open?</summary>
+        In Numbers choose <em>File → Export To → CSV…</em> (or Excel) and drop that file here instead. Password-protected files need the password removed first.
+      </details>
+    </div>
+    <div id="imp-tables"></div>
+    <div class="card" id="imp-review" hidden>
+      <div class="row between wrap">
+        <h2>Review before importing</h2>
+        <div class="row"><span class="muted" id="imp-count"></span>
+          <button class="btn ghost" id="impClear">Clear</button>
+          <button class="btn primary" id="impCommit">Import selected</button></div>
+      </div>
+      <p class="muted small">Everything is editable. PDF details are read automatically and may need a quick check.</p>
+      <div class="scroll">
+        <table class="data review">
+          <thead><tr><th><input type="checkbox" id="impAll" checked title="Select all"></th><th>Date</th><th>#</th><th>Client</th><th>Hours</th><th>Rate</th><th>Amount</th><th>Status</th><th>From</th></tr></thead>
+          <tbody id="imp-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= BACKUP ================= -->
+  <section class="panel" id="panel-backup" hidden>
+    <div class="grid2">
+      <div class="card">
+        <h2>Back up</h2>
+        <p>Your data lives only in this browser on this device. Download a backup now and then — it includes every invoice, write-off and receipt file.</p>
+        <p id="backup-note" class="small"></p>
+        <div class="row wrap">
+          <button class="btn primary" id="btnBackup">Download backup</button>
+          <label class="btn ghost">Restore a backup<input type="file" id="restoreInput" accept=".json,application/json" hidden></label>
+        </div>
+        <p class="muted small">To use it on another device (say, your phone), download a backup here and restore it there.</p>
+      </div>
+      <div class="card">
+        <h2>For your accountant</h2>
+        <p>Spreadsheets for the year selected at the top.</p>
+        <div class="row wrap">
+          <button class="btn" id="btnCsvInv">Invoices (.csv)</button>
+          <button class="btn" id="btnCsvExp">Write-offs (.csv)</button>
+          <button class="btn" id="btnReceipts">Download receipt files</button>
+        </div>
+        <hr>
+        <button class="btn danger" id="btnWipe">Delete everything…</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="dateDialog">
+  <form method="dialog">
+    <p id="dateDialogMsg"></p>
+    <input type="date" id="dateDialogInput">
+    <div class="row end"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" value="ok">Mark paid</button></div>
+  </form>
+</dialog>
+
+<dialog id="fileDialog" class="filedlg">
+  <form method="dialog">
+    <div class="row between"><strong id="fileDialogName"></strong>
+      <div class="row"><a class="btn tiny ghost" id="fileDialogOpen" target="_blank" rel="noopener">Download</a><button class="btn tiny">Close</button></div></div>
+    <div id="fileDialogBody"></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="vendor/xlsx.full.min.js"></script>
+<script src="vendor/pdf.min.js"></script>
+<script src="tax.js"></script>
+<script src="importers.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
