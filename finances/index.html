@@ -145,12 +145,13 @@
     <h2 class="section">Write-offs</h2>
     <div class="grid2">
       <div class="card">
-        <div class="drop" id="receiptDrop" tabindex="0" role="button" aria-label="Add receipts">
+        <label class="drop" id="receiptDrop" tabindex="0" aria-label="Add receipts">
           <div class="drop-icon">⬇</div>
           <div><strong>Drop receipts here</strong> — photos, screenshots or PDFs</div>
           <div class="muted small">or click to choose. Each file becomes a write-off; PDFs get their total read automatically.</div>
+          <span class="btn tiny choose">Choose files…</span>
           <input type="file" id="receiptInput" multiple accept="image/*,.pdf,.heic,.heif" hidden>
-        </div>
+        </label>
         <p class="needs-banner" id="exp-needs" hidden></p>
       </div>
 
@@ -195,12 +196,13 @@
         <li>For spreadsheets with one invoice per row, confirm which column is which.</li>
         <li>Check the list, fix anything that's off, and press <strong>Import</strong>.</li>
       </ol>
-      <div class="drop big" id="importDrop" tabindex="0" role="button" aria-label="Choose invoice files">
+      <label class="drop big" id="importDrop" tabindex="0" aria-label="Choose invoice files">
         <div class="drop-icon">⬇</div>
         <div><strong>Drop invoice files here</strong></div>
         <div class="muted small">.numbers · .xlsx · .csv · .pdf — files stay on this device, nothing is uploaded</div>
-        <input type="file" id="importInput" multiple accept=".numbers,.xlsx,.xls,.csv,.tsv,.ods,.pdf" hidden>
-      </div>
+        <span class="btn choose">Choose files…</span>
+        <input type="file" id="importInput" multiple hidden>
+      </label>
       <div class="row">
         <label class="small">Invoices without a paid/pending column are
           <select id="impDefaultStatus"><option value="paid">Paid</option><option value="pending">Pending</option></select>
@@ -217,6 +219,8 @@
       <div class="row between wrap">
         <h2>Review before importing</h2>
         <div class="row"><span class="muted" id="imp-count"></span>
+          <button class="btn ghost" id="impAllPaid">All paid</button>
+          <button class="btn ghost" id="impAllPending">All pending</button>
           <button class="btn ghost" id="impClear">Clear</button>
           <button class="btn primary" id="impCommit">Import selected</button></div>
       </div>
@@ -273,6 +277,8 @@
     <div id="fileDialogBody"></div>
   </form>
 </dialog>
+
+<div id="dropOverlay" class="drop-overlay" hidden><div id="dropOverlayText">Drop files</div></div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
